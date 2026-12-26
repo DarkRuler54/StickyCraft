@@ -1,0 +1,25 @@
+/target/
+/dist/
+/shots/
+*.pdb
+*.log
+*.tmp
+*.lock.bak
+*.dat
+__pycache__/
+*.pyc
+.vs/
+.idea/
+.vscode/
+
+# Local notes, private exports and build output
+/MECHANICS.md
+/mechanics.json
+StickyCraft-*.json
+instanz.lock
+*.exe
+*.zip
+.env
+.env.*
+Thumbs.db
+Desktop.ini

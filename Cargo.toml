@@ -1,0 +1,31 @@
+[package]
+name = "stickycraft"
+version = "1.0.1"
+edition = "2021"
+license = "MIT"
+description = "Private Haftnotizen für Windows"
+
+[[bin]]
+name = "StickyCraft"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+image = { version="0.25", default-features=false, features=["png","jpeg","webp"] }
+chrono = "0.4"
+rfd = { version="0.15", default-features=false }
+serde = { version="1", features=["derive"] }
+serde_json = "1"
+arboard = "3"
+windows-sys = {version = "0.61", features=["Win32_Foundation","Win32_Security_Cryptography","Win32_Storage_FileSystem","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading","Win32_UI_Input_KeyboardAndMouse","Win32_System_LibraryLoader","Win32_Graphics_Dwm","Win32_UI_HiDpi"]}
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+opt-level = 2
+
