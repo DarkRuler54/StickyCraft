@@ -180,11 +180,18 @@ unsafe fn paint(hwnd: HWND, desktop: RECT, current: Option<RECT>) {
     EndPaint(hwnd, &ps);
 }
 
+fn capture_size(rect: RECT) -> Result<(i32, i32), String> {
+    let w = rect.right.saturating_sub(rect.left);
+    let h = rect.bottom.saturating_sub(rect.top);
+    crate::media::check_size(w as u32, h as u32).map_err(|_| {
+        "Bitte wähle einen kleineren Bildschirmausschnitt (max. 8.192 Pixel je Seite und 24 Megapixel)."
+    })?;
+    Ok((w, h))
+}
+
 unsafe fn read_region(rect: RECT) -> Result<RgbaImage, String> {
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if i64::from(w) * i64::from(h) > 32_000_000 {
-        return Err("Bitte wähle einen kleineren Bildschirmausschnitt.".into());
-    }
+    // Reject selections that cannot be attached before copying any desktop pixels.
+    let (w, h) = capture_size(rect)?;
     let mut pixels = RgbaImage::new(w as u32, h as u32);
     let screen = GetDC(null_mut());
     if screen.is_null() {
@@ -281,5 +288,20 @@ mod tests {
         let mut image = RgbaImage::from_raw(1, 2, vec![1, 2, 3, 0, 4, 5, 6, 72]).unwrap();
         bgrx_to_rgba(&mut image);
         assert_eq!(image.as_raw(), &[3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn selections_match_attachment_limits_before_screen_read() {
+        let selection = |width, height| RECT {
+            left: -4096,
+            top: -600,
+            right: width - 4096,
+            bottom: height - 600,
+        };
+        assert_eq!(capture_size(selection(8192, 800)).unwrap(), (8192, 800));
+        assert_eq!(capture_size(selection(6000, 4000)).unwrap(), (6000, 4000));
+        for (w, h) in [(8193, 800), (6001, 4000), (0, 800), (100, -1)] {
+            assert!(capture_size(selection(w, h)).is_err());
+        }
     }
 }

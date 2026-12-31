@@ -183,12 +183,63 @@ fn blank_paper(ui: &Ui, center: Pos2, t: Theme, hover: bool) {
     }
 }
 
+struct Preview<'a> {
+    first: &'a str,
+    rows: [&'a str; 3],
+    is_check: bool,
+    preview: bool,
+}
+impl<'a> Preview<'a> {
+    fn new(n: &'a Note) -> Self {
+        let body = n.doc.text.trim();
+        let mut lines = body.lines();
+        let first = lines.next().unwrap_or(if n.images.is_empty() {
+            "Leere Notiz"
+        } else {
+            "Bild"
+        });
+        let is_check = first.starts_with("☐ ") || first.starts_with("☑ ");
+        if is_check {
+            lines = body.lines();
+        }
+        let rows = std::array::from_fn(|_| lines.next().unwrap_or_default());
+        let preview = rows.iter().all(|s| s.is_empty()) && first.chars().nth(40).is_some();
+        Self {
+            first,
+            rows,
+            is_check,
+            preview,
+        }
+    }
+    fn row_count(rows: &[&str; 3]) -> usize {
+        rows.iter()
+            .rposition(|s| !s.is_empty())
+            .map_or(0, |i| i + 1)
+    }
+    fn height(&self, n: &Note) -> f32 {
+        let base = if self.is_check {
+            55.
+        } else if self.preview {
+            119.
+        } else {
+            77.
+        };
+        base + 23. * Self::row_count(&self.rows) as f32 + if n.images.is_empty() { 0. } else { 80. }
+    }
+}
+
 impl Sticky {
     pub fn list(&mut self, ui: &mut Ui, t: Theme) {
         let ctx = ui.ctx().clone();
         let h = ui.max_rect().height();
         if ctrl(&ctx, Key::N) {
             self.action(&ctx, Action::New);
+        }
+        if ctrl(&ctx, Key::S) && self.shot.is_none() {
+            if self.save_error.is_some() {
+                self.changed();
+            }
+            self.flush();
         }
         if ctrl(&ctx, Key::F) {
             self.search = true;
@@ -201,6 +252,7 @@ impl Sticky {
             } else {
                 self.query.clear();
                 self.filter = None;
+                self.reset_scroll = true;
             }
         }
         if !self.book.dock {
@@ -231,7 +283,7 @@ impl Sticky {
             if self.book.notes.iter().any(|n| n.open) {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             } else {
-                self.close(&ctx);
+                self.exit_requested = true;
             }
         }
         let mut area = rect(2., 52., 356., h - 55.);
@@ -268,7 +320,7 @@ impl Sticky {
                 self.set_dock(&ctx);
             }
         }
-        if let Some(msg) = self.save_error.clone() {
+        if self.save_error.is_some() {
             if button(
                 ui,
                 rect(14., 52., 332., 34.),
@@ -280,7 +332,7 @@ impl Sticky {
             ) {
                 self.changed();
                 if !self.flush() {
-                    err(&msg);
+                    err(self.save_error.as_deref().unwrap_or_default());
                 }
             }
             area.min.y += 40.;
@@ -296,9 +348,10 @@ impl Sticky {
         } else {
             let compact = h < 330.;
             let search_id = Id::new("search");
+            let mut indices = Vec::new();
             if !compact {
                 let base = area.top() + 6.;
-                self.actions(ui, base, t, search_id);
+                indices = self.actions(ui, base, t, search_id);
                 area.min.y = base + 139.;
             }
             let mut scroll = ScrollArea::vertical()
@@ -313,10 +366,9 @@ impl Sticky {
                     ui.spacing_mut().item_spacing.y = 0.;
                     if compact {
                         let (r, _) = ui.allocate_exact_size(vec2(350., 139.), Sense::hover());
-                        self.actions(ui, r.top(), t, search_id);
+                        indices = self.actions(ui, r.top(), t, search_id);
                     }
-                    let ids = self.book.filtered(&self.query, self.filter);
-                    if ids.is_empty() {
+                    if indices.is_empty() {
                         let top = ui.cursor().min.y;
                         let available = (ui.clip_rect().bottom() - top).max(0.);
                         let empty = self.book.notes.is_empty();
@@ -372,8 +424,19 @@ impl Sticky {
                             }
                         }
                     }
-                    for id in ids {
-                        ui.push_id(id, |ui| self.card(ui, id, t));
+                    // Only visible cards need widgets, text layout and textures.
+                    let mut y = ui.cursor().min.y;
+                    for &index in &indices {
+                        let n = &self.book.notes[index];
+                        let height = Preview::new(n).height(n);
+                        let r = rect(16., y, 328., height);
+                        if ui.is_rect_visible(r) {
+                            ui.push_id(n.id, |ui| self.card(ui, index, r, t));
+                        }
+                        y += height + 12.;
+                    }
+                    if !indices.is_empty() {
+                        ui.allocate_space(vec2(348., (y - ui.cursor().min.y).max(0.)));
                     }
                 });
             });
@@ -401,7 +464,7 @@ impl Sticky {
             }
         }
     }
-    fn actions(&mut self, ui: &mut Ui, top: f32, t: Theme, search_id: Id) {
+    fn actions(&mut self, ui: &mut Ui, top: f32, t: Theme, search_id: Id) -> Vec<usize> {
         let ctx = ui.ctx().clone();
         if button(
             ui,
@@ -445,17 +508,16 @@ impl Sticky {
                 .hint_text("Notizen durchsuchen")
                 .desired_width(226.),
         );
-        if search.changed() {
+        if search.changed() && ctx.screen_rect().height() >= 330. {
             self.reset_scroll = true;
         }
-        if std::mem::take(&mut self.search) {
+        let focus_search = std::mem::take(&mut self.search);
+        if focus_search {
             search.request_focus();
             ctx.request_repaint();
         }
-        if search.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some(id) = self.book.filtered(&self.query, self.filter).first() {
-                self.open(&ctx, *id);
-            }
+        if (focus_search || search.changed()) && ctx.screen_rect().height() < 330. {
+            search.scroll_to_me(Some(Align::Center));
         }
         if !self.query.is_empty()
             && icon(
@@ -468,6 +530,7 @@ impl Sticky {
             )
         {
             self.query.clear();
+            self.reset_scroll = true;
             self.search = true;
         }
         if let Some(i) = self.filter {
@@ -488,7 +551,13 @@ impl Sticky {
         ) {
             self.menu = Some((Menu::Filter, pos2(94., r.bottom() + 4.)));
         }
-        let total = self.book.filtered(&self.query, self.filter).len();
+        let indices = self.book.filtered_indices(&self.query, self.filter);
+        if search.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+            if let Some(&index) = indices.first() {
+                self.open(&ctx, self.book.notes[index].id);
+            }
+        }
+        let total = indices.len();
         let title = if self.query.trim().is_empty() && self.filter.is_none() {
             "Meine Notizen"
         } else {
@@ -520,39 +589,17 @@ impl Sticky {
         ) {
             self.menu = Some((Menu::All, pos2(94., top + 130.)));
         }
+        indices
     }
-    fn card(&mut self, ui: &mut Ui, id: u64, t: Theme) {
-        let Some(n) = self.book.get(id) else { return };
-        let body = n.doc.text.trim();
-        let mut lines = body.lines();
-        let first = lines.next().unwrap_or(if n.images.is_empty() {
-            "Leere Notiz"
-        } else {
-            "Bild"
-        });
-        let is_check = first.starts_with("☐ ") || first.starts_with("☑ ");
-        let mut rows: Vec<_> = if is_check {
-            body.lines().take(3).collect()
-        } else {
-            lines.take(3).collect()
-        };
-        while rows.last() == Some(&"") {
-            rows.pop();
-        }
-        let preview = body.chars().count() > 40 && rows.is_empty();
-        let height = if is_check {
-            55.
-        } else if preview {
-            119.
-        } else {
-            77.
-        } + 23. * rows.len() as f32
-            + if !n.images.is_empty() { 80. } else { 0. };
-        let (outer, _) = ui.allocate_exact_size(vec2(348., height + 12.), Sense::hover());
-        if !ui.is_rect_visible(outer) {
-            return;
-        }
-        let r = rect(16., outer.top(), 328., height);
+    fn card(&mut self, ui: &mut Ui, index: usize, r: Rect, t: Theme) {
+        let n = &self.book.notes[index];
+        let id = n.id;
+        let Preview {
+            first,
+            rows,
+            is_check,
+            preview,
+        } = Preview::new(n);
         let top = r.top();
         let response = reveal(ui, r, "open", "Notiz öffnen");
         let paper = t.paper(n.color);
@@ -600,15 +647,7 @@ impl Sticky {
             );
             y += 27.;
         }
-        let mut index = n.doc.text.chars().take_while(|c| c.is_whitespace()).count()
-            + if is_check {
-                0
-            } else {
-                first.chars().count()
-                    + 1
-                    + usize::from(body.as_bytes().get(first.len()) == Some(&13))
-            };
-        for (i, line) in rows.iter().enumerate() {
+        for (i, line) in rows[..Preview::row_count(&rows)].iter().enumerate() {
             let checked = line.starts_with("☑ ");
             let task = checked || line.starts_with("☐ ");
             let x = if task { 54. } else { 31. };
@@ -623,7 +662,16 @@ impl Sticky {
                         .rect_stroke(b, 3, Stroke::new(1.4_f32, sub), StrokeKind::Inside);
                 }
                 if reveal(ui, b.expand(4.), ("tick", i), "Aufgabe abhaken").clicked() {
-                    tick = Some(index);
+                    // str::lines strips CRLF. Count the original characters
+                    // only on click so mixed line endings keep exact offsets.
+                    let body = n.doc.text.trim_start();
+                    let leading = n.doc.text[..n.doc.text.len() - body.len()].chars().count();
+                    let before: usize = body
+                        .split_inclusive('\n')
+                        .take(i + usize::from(!is_check))
+                        .map(|line| line.chars().count())
+                        .sum();
+                    tick = Some(leading + before);
                 }
             }
             snippet(
@@ -636,7 +684,6 @@ impl Sticky {
                 1,
             );
             y += 23.;
-            index += line.chars().count() + 1;
         }
         if let Some(pic) = n.images.first() {
             if let Some(texture) = self.textures.fetch(ui.ctx(), pic) {
@@ -737,7 +784,7 @@ impl Sticky {
                     return true;
                 }
                 if row(ui, rr(4.), "x", "StickyCraft beenden", t.fg) {
-                    self.close(&ctx);
+                    self.exit_requested = true;
                     return true;
                 }
             }
@@ -764,8 +811,7 @@ impl Sticky {
                     t.fg,
                 ) {
                     if n.open {
-                        self.book.get_mut(id).unwrap().open = false;
-                        self.changed();
+                        self.close_note(&ctx, id);
                     } else {
                         self.open(&ctx, id);
                     }

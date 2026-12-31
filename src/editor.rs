@@ -10,11 +10,72 @@ pub struct Edit {
     last_typed: Option<Instant>,
     menu: bool,
     focus: bool,
-    pending: Option<Event>,
+    pending: Vec<Event>,
+    closing: bool,
     notice: Option<(&'static str, Instant)>,
 }
 
 impl Edit {
+    pub fn has_pending_input(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn defer_close(&mut self) -> bool {
+        if self.has_pending_input() {
+            self.closing = true;
+            return true;
+        }
+        false
+    }
+
+    // TextEdit updates the selection only when rendered. A shortcut that
+    // depends on a preceding edit must see that updated selection, even when
+    // Windows delivers both events before a single repaint.
+    fn prepare_input(&mut self, ctx: &Context) {
+        ctx.input_mut(|input| {
+            let events = &mut input.events;
+            if self.has_pending_input() {
+                self.pending.append(events);
+                *events = std::mem::take(&mut self.pending);
+            }
+            let mut edited = false;
+            let mut selection_pending = false;
+            for (i, event) in events.iter().enumerate() {
+                let (separate, selection) = match event {
+                    Event::Paste(_) | Event::Cut => (true, true),
+                    Event::Text(_) => (selection_pending, false),
+                    Event::Ime(_) => (false, false),
+                    Event::Key {
+                        key,
+                        modifiers,
+                        pressed: true,
+                        ..
+                    } => {
+                        use Key::*;
+                        let command = *key == Enter
+                            || (modifiers.ctrl && matches!(key, B | I | U | T | Y | Z | L | K | F));
+                        let movement = matches!(key, ArrowUp | ArrowDown | ArrowLeft | ArrowRight)
+                            || matches!(key, Home | End | Backspace | Delete | PageUp | PageDown)
+                            || (*key == A && modifiers.ctrl);
+                        if !command && !movement {
+                            continue;
+                        }
+                        (command, movement)
+                    }
+                    _ => continue,
+                };
+                if edited && separate {
+                    self.pending = events.split_off(i);
+                    break;
+                }
+                selection_pending |= selection;
+                edited = true;
+            }
+        });
+        if self.has_pending_input() {
+            ctx.request_repaint();
+        }
+    }
     pub fn remember(&mut self, doc: &Rich) {
         self.last_typed = None;
         if self.undo.len() >= 60 {
@@ -59,7 +120,6 @@ enum Cmd {
     None,
     OpenList,
     New,
-    Close,
     Pin,
     Delete,
     Image,
@@ -69,6 +129,60 @@ enum Cmd {
     View(u64),
     Search,
     Save,
+}
+
+// egui-winit consumes a paste keypress, even if the clipboard contains
+// only an image. Observe the shortcut on key-down in our own event loop.
+// The user may release Ctrl before V or switch windows before key-up.
+thread_local! {
+    static PASTE: std::cell::Cell<Option<(usize, u32, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_paste(msg: &MSG) {
+    use windows_sys::Win32::{
+        System::DataExchange::GetClipboardSequenceNumber,
+        UI::Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_INSERT, VK_MENU, VK_SHIFT, VK_V,
+        },
+    };
+    if msg.message != WM_KEYDOWN || msg.lParam & (1 << 30) != 0 {
+        return;
+    }
+    let modifier = match msg.wParam as u16 {
+        VK_V => VK_CONTROL,
+        VK_INSERT => VK_SHIFT,
+        _ => return,
+    };
+    // SAFETY: only inspect the modifier state of the current UI thread.
+    unsafe {
+        if GetKeyState(modifier.into()) < 0
+            && GetKeyState(VK_MENU.into()) >= 0
+            && !msg.hwnd.is_null()
+            && GetForegroundWindow() == msg.hwnd
+        {
+            PASTE.set(Some((
+                msg.hwnd as usize,
+                GetClipboardSequenceNumber(),
+                Instant::now(),
+            )));
+        }
+    }
+}
+
+fn take_image_paste(ctx: &Context) -> bool {
+    if !ctx.input(|i| i.focused) {
+        return false;
+    }
+    PASTE.take().is_some_and(|(window, sequence, at)| {
+        // Never paste from a changed clipboard or into a newly focused window.
+        at.elapsed() < Duration::from_secs(2)
+            && unsafe {
+                GetForegroundWindow() as usize == window
+                    && windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+                        == sequence
+            }
+            && !ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))))
+    })
 }
 
 fn paste_image(c: &mut arboard::Clipboard) -> Option<image::RgbaImage> {
@@ -237,14 +351,7 @@ fn body(
             changed = true;
             select(&ctx, id, ed.selected.clone());
         }
-        if let Some(event) = ed.pending.take() {
-            ctx.input_mut(|i| i.events.push(event));
-        }
-        if ctx.input(|i| {
-            i.events.iter().any(
-                |e| matches!(e,Event::Key{key:Key::V,modifiers,pressed:false,..} if modifiers.ctrl),
-            )
-        }) {
+        if take_image_paste(&ctx) {
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
                 if clipboard.get_text().map_or(true, |s| s.is_empty()) {
                     if let Some(img) = paste_image(&mut clipboard) {
@@ -253,27 +360,23 @@ fn body(
                 }
             }
         }
-        let limit = MAX_TEXT.saturating_sub(n.doc.style.len().saturating_sub(ed.selected.len()));
-        ctx.input_mut(|i| {
-            i.events.retain(|e| {
-                if matches!(e,Event::Paste(s)|Event::Text(s) if s.chars().count()>limit) {
-                    ed.notice = Some(("Zu lang · Limit 160.000 Zeichen", Instant::now()));
-                    return false;
-                }
-                true
-            });
-        });
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
             *cmd = Cmd::File(p);
         }
-        if ed.selected.is_empty()
-            && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none())
-            && ed.selected.start <= n.doc.style.len()
-        {
+        let plain_enter = ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                    if modifiers.is_none())
+            })
+        });
+        if ed.selected.is_empty() && plain_enter && ed.selected.start <= n.doc.style.len() {
             let old = n.doc.clone();
-            if n.doc.style.len() + 3 <= MAX_TEXT {
-                if let Some(p) = n.doc.next_item(ed.selected.start) {
-                    enter(&ctx, Key::Enter);
+            if let Some(p) = n.doc.next_item(ed.selected.start) {
+                enter(&ctx, Key::Enter);
+                if n.doc.style.len() > MAX_TEXT {
+                    n.doc = old;
+                    ed.notice = Some(("Zu lang · Limit 160.000 Zeichen", Instant::now()));
+                } else {
                     ed.remember(&old);
                     ed.selected = p..p;
                     select(&ctx, id, ed.selected.clone());
@@ -283,18 +386,40 @@ fn body(
         }
     }
     if let Some(flag) = action {
-        ed.remember(&n.doc);
         let old = ed.selected.clone();
         let original = n.doc.clone();
-        ed.selected = n.doc.toggle(ed.selected.clone(), flag);
+        let selection = n.doc.toggle(old, flag);
         if n.doc.style.len() > MAX_TEXT {
             n.doc = original;
-            ed.selected = old;
             ed.notice = Some(("Zu lang · Limit 160.000 Zeichen", Instant::now()));
+        } else {
+            ed.remember(&original);
+            ed.selected = selection;
+            changed = true;
         }
         select(&ctx, id, ed.selected.clone());
-        changed = true;
     }
+    let mut limit = MAX_TEXT.saturating_sub(n.doc.style.len().saturating_sub(ed.selected.len()));
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            let count = match e {
+                Event::Paste(s) | Event::Text(s) => s.chars().count(),
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => 1,
+                _ => return true,
+            };
+            if count > limit {
+                ed.notice = Some(("Zu lang · Limit 160.000 Zeichen", Instant::now()));
+                return false;
+            }
+            limit -= count;
+            true
+        });
+    });
     let contents = rect(10., 46., r.width() - 20., bar.top() - 51.);
     ui.scope_builder(UiBuilder::new().max_rect(contents), |ui| {
         ScrollArea::vertical()
@@ -312,6 +437,17 @@ fn body(
                 } else {
                     60.
                 };
+                // TextEdit removes the selection before inserting its replacement.
+                // Inherit common styling before that information disappears.
+                let replacing = !ed.selected.is_empty()
+                    && ctx.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
+                    });
+                if replacing {
+                    n.doc.typing = Some(old.active(ed.selected.clone()));
+                }
                 let output = TextEdit::multiline(&mut n.doc)
                     .id(id)
                     .frame(false)
@@ -324,12 +460,23 @@ fn body(
                     .font(font(size, false))
                     .layouter(&mut lay)
                     .show(ui);
+                if replacing {
+                    n.doc.typing = old.typing;
+                }
                 let mut sel = output
                     .cursor_range
                     .map(|c| c.as_sorted_char_range())
                     .unwrap_or_else(|| ed.selected.clone());
-                if output.response.changed() {
-                    ed.typed(&old);
+                if output.response.changed() && old != n.doc {
+                    if ctx.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, Event::Paste(_) | Event::Cut))
+                    }) {
+                        ed.remember(&old);
+                    } else {
+                        ed.typed(&old);
+                    }
                     changed = true;
                     ctx.request_repaint();
                 } else if ed.selected != sel && action.is_none() {
@@ -369,7 +516,7 @@ fn body(
                 output.response.context_menu(|ui| {
                     for (s, event) in [("Ausschneiden", Event::Cut), ("Kopieren", Event::Copy)] {
                         if ui.button(s).clicked() {
-                            ed.pending = Some(event);
+                            ed.pending.push(event);
                             ed.focus = true;
                             ui.close_menu();
                             ctx.request_repaint();
@@ -377,7 +524,7 @@ fn body(
                     }
                     if ui.button("Einfügen").clicked() {
                         if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                            ed.pending = Some(Event::Paste(text.replace("\r\n", "\n")));
+                            ed.pending.push(Event::Paste(text.replace("\r\n", "\n")));
                         } else if let Some(img) = arboard::Clipboard::new()
                             .ok()
                             .and_then(|mut c| paste_image(&mut c))
@@ -447,7 +594,8 @@ fn note_ui(
     let mut changed = false;
     let info = ctx.input(|i| i.viewport().clone());
     // Consume pending input before closing, even if the shortcut arrived in the same frame.
-    let closing = info.close_requested() || ctrl(ctx, Key::W);
+    ed.prepare_input(ctx);
+    ed.closing |= ctrl(ctx, Key::W) || info.close_requested();
     if ctrl(ctx, Key::N) {
         cmd = Cmd::New;
     }
@@ -518,7 +666,7 @@ fn note_ui(
                 t.fg,
                 "Zettel schließen · Strg+W",
             ) {
-                cmd = Cmd::Close;
+                ed.closing = true;
             }
             changed |= body(ui, n, ed, t, font_size, cache, &mut cmd);
             if let Some((msg, time)) = ed.notice {
@@ -589,7 +737,7 @@ fn note_ui(
             }
         }
     }
-    (if closing { Cmd::Close } else { cmd }, changed)
+    (cmd, changed)
 }
 impl Sticky {
     pub fn windows(&mut self, ctx: &Context, t: Theme) {
@@ -642,19 +790,26 @@ impl Sticky {
                 }
                 note_ui(c, note, ed, t, size, &mut self.textures)
             });
+            let closing = !ed.has_pending_input() && std::mem::take(&mut ed.closing);
             if changed {
                 self.changed();
                 ctx.request_repaint();
             }
+            // A drop or image paste in this frame is part of the final edit.
+            if closing && !matches!(cmd, Cmd::File(_) | Cmd::Pasted(_)) {
+                cmd = Cmd::None;
+            }
             if matches!(cmd, Cmd::Image) {
-                cmd = rfd::FileDialog::new()
-                    .add_filter("Bild", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                    .map(Cmd::File)
-                    .unwrap_or(Cmd::None);
+                cmd = modal(|| {
+                    rfd::FileDialog::new()
+                        .add_filter("Bild", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file()
+                })
+                .map(Cmd::File)
+                .unwrap_or(Cmd::None);
             }
             match cmd {
-                Cmd::None => continue,
+                Cmd::None if !closing => continue,
                 Cmd::New => self.action(ctx, Action::Add),
                 Cmd::Pin => self.pin(ctx, id),
                 Cmd::Search | Cmd::OpenList => {
@@ -676,17 +831,6 @@ impl Sticky {
                         err(self.save_error.as_deref().unwrap_or_default());
                     }
                 }
-                Cmd::Close => {
-                    self.book.get_mut(id).unwrap().open = false;
-                    self.editors.remove(&id);
-                    self.changed();
-                    self.flush();
-                    if !self.book.notes.iter().any(|n| n.open)
-                        && ctx.input(|i| i.viewport().minimized == Some(true))
-                    {
-                        focus(ctx, ViewportId::ROOT);
-                    }
-                }
                 Cmd::Remove(pic) => {
                     if !self.book.confirm
                         || ask("Bild entfernen?", "Dieses Bild aus der Notiz löschen?")
@@ -701,13 +845,20 @@ impl Sticky {
                 Cmd::View(pic) => self.gallery = Some(pic),
                 Cmd::File(ref path) => {
                     let pic = Picture::from_path(self.book.take_id(), path);
-                    self.add_picture(id, pic);
+                    if !self.add_picture(id, pic) {
+                        continue;
+                    }
                 }
                 Cmd::Pasted(img) => {
                     let pic = Picture::new(self.book.take_id(), img);
-                    self.add_picture(id, pic);
+                    if !self.add_picture(id, pic) {
+                        continue;
+                    }
                 }
-                Cmd::Image => {}
+                Cmd::None | Cmd::Image => {}
+            }
+            if closing {
+                self.close_note(ctx, id);
             }
             ctx.request_repaint();
         }
@@ -751,10 +902,227 @@ impl Sticky {
             }
         }
     }
-    fn add_picture(&mut self, id: u64, pic: Result<Picture, String>) {
-        match pic.and_then(|p| self.book.attach(id, p)) {
-            Ok(()) => self.changed(),
-            Err(e) => err(&e),
+    pub(super) fn close_note(&mut self, ctx: &Context, id: u64) {
+        if self.editors.get_mut(&id).is_some_and(Edit::defer_close) {
+            ctx.request_repaint();
+            return;
         }
+        self.book.get_mut(id).unwrap().open = false;
+        self.changed();
+        if !self.flush() {
+            self.book.get_mut(id).unwrap().open = true;
+            let ed = self.editors.entry(id).or_default();
+            ed.notice = Some(("Nicht gespeichert · Zettel bleibt offen", Instant::now()));
+            ed.focus = true;
+            ctx.send_viewport_cmd_to(viewport(id), ViewportCommand::CancelClose);
+            return;
+        }
+        self.editors.remove(&id);
+        if !self.book.notes.iter().any(|n| n.open)
+            && ctx.input(|i| i.viewport().minimized == Some(true))
+        {
+            focus(ctx, ViewportId::ROOT);
+        }
+    }
+    fn add_picture(&mut self, id: u64, pic: Result<Picture, String>) -> bool {
+        if let Err(e) = pic.and_then(|p| self.book.attach(id, p)) {
+            err(&e);
+            return false;
+        }
+        self.changed();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn key(key: Key) -> Event {
+        Event::Key {
+            key,
+            modifiers: if key == Key::Enter {
+                Modifiers::NONE
+            } else {
+                Modifiers::CTRL | Modifiers::COMMAND
+            },
+            physical_key: Some(key),
+            repeat: false,
+            pressed: true,
+        }
+    }
+
+    struct Editor {
+        ctx: Context,
+        app: Sticky,
+    }
+    impl Editor {
+        fn new() -> Self {
+            let ctx = Context::default();
+            ctx.set_embed_viewports(true);
+            let mut app = Sticky::new(&ctx, Book::default(), None, None);
+            app.action(&ctx, Action::New);
+            let mut this = Self { ctx, app };
+            this.draw(vec![]);
+            this
+        }
+        fn draw(&mut self, events: Vec<Event>) {
+            self.input(RawInput {
+                events,
+                ..Default::default()
+            });
+        }
+        fn input(&mut self, mut data: RawInput) {
+            data.screen_rect = Some(rect(0., 0., 300., 300.));
+            let _ = self
+                .ctx
+                .run(data, |ctx| self.app.windows(ctx, Theme::new(false)));
+        }
+        fn doc(&self) -> &Rich {
+            &self.app.book.notes[0].doc
+        }
+    }
+
+    #[test]
+    fn quick_typing_enter_and_close_preserve_checklist_order() {
+        let mut a = Editor::new();
+        a.draw(vec![Event::Text("☐ ".into())]);
+        a.draw(vec![
+            Event::Text("Köln".into()),
+            key(Key::Enter),
+            Event::Text("Bonn".into()),
+            key(Key::W),
+        ]);
+        a.draw(vec![]);
+        assert_eq!(a.doc().text, "☐ Köln\n☐ Bonn");
+        assert!(!a.app.book.notes[0].open);
+    }
+
+    #[test]
+    fn rapid_select_all_then_bold_formats_the_selected_text() {
+        let mut a = Editor::new();
+        a.draw(vec![Event::Text("Größe".into())]);
+        a.draw(vec![key(Key::A), key(Key::B)]);
+        a.draw(vec![]);
+        assert_eq!(a.doc().style, [BOLD; 5]);
+    }
+
+    #[test]
+    fn undo_after_paste_preserves_the_preceding_typing() {
+        let mut a = Editor::new();
+        a.draw(vec![Event::Text("Ziel ".into())]);
+        a.draw(vec![Event::Paste("Wien".into())]);
+        a.draw(vec![key(Key::Z)]);
+        assert_eq!(a.doc().text, "Ziel ");
+        a.draw(vec![key(Key::Y)]);
+        assert_eq!(a.doc().text, "Ziel Wien");
+    }
+
+    #[test]
+    fn replacing_formatted_unicode_text_preserves_styles_and_undo() {
+        let mut a = Editor::new();
+        a.draw(vec![Event::Text("Übung".into())]);
+        a.draw(vec![key(Key::A)]);
+        a.draw(vec![key(Key::I)]);
+        a.draw(vec![key(Key::U)]);
+        let before = a.doc().clone();
+        a.draw(vec![Event::Paste("雪🍏".into())]);
+        assert_eq!(a.doc().style, [ITALIC | UNDERLINE; 2]);
+        a.draw(vec![key(Key::Z)]);
+        assert_eq!(*a.doc(), before);
+        a.draw(vec![key(Key::Y)]);
+        assert_eq!(a.doc().text, "雪🍏");
+        assert_eq!(a.doc().style, [ITALIC | UNDERLINE; 2]);
+    }
+
+    #[test]
+    fn plain_enter_counts_towards_the_limit_and_warns_without_truncating() {
+        let mut a = Editor::new();
+        a.draw(vec![Event::Paste("x".repeat(MAX_TEXT - 1))]);
+        a.draw(vec![key(Key::Enter), Event::Text("y".into())]);
+        assert_eq!(a.doc().style.len(), MAX_TEXT);
+        assert!(a.doc().text.ends_with('\n'));
+        assert!(a.app.editors[&1].notice.is_some());
+        a.app.editors.get_mut(&1).unwrap().notice = None;
+        a.draw(vec![key(Key::Enter)]);
+        assert!(a.app.editors[&1].notice.is_some());
+        assert_eq!(a.doc().style.len(), MAX_TEXT);
+    }
+
+    #[test]
+    fn full_note_rejects_longer_list_without_losing_redo() {
+        let mut a = Editor::new();
+        let full = "x".repeat(MAX_TEXT);
+        a.draw(vec![Event::Paste(full.clone())]);
+        a.draw(vec![key(Key::A)]);
+        a.draw(vec![Event::Text("Entwurf".into())]);
+        a.draw(vec![key(Key::Z)]);
+        let mut bullet = key(Key::L);
+        if let Event::Key { modifiers, .. } = &mut bullet {
+            modifiers.shift = true;
+        }
+        a.draw(vec![bullet]);
+        assert_eq!(a.doc().text.len(), MAX_TEXT);
+        assert!(a.doc().text == full);
+        assert!(a.app.editors[&1].notice.is_some());
+        a.draw(vec![key(Key::Y)]);
+        assert_eq!(a.doc().text, "Entwurf");
+    }
+
+    #[test]
+    fn an_empty_task_can_be_removed_at_the_character_limit() {
+        let mut a = Editor::new();
+        let prefix = format!("{}\n", "ü".repeat(MAX_TEXT - 3));
+        a.draw(vec![Event::Paste(format!("{prefix}☐ "))]);
+        a.draw(vec![key(Key::Enter)]);
+        assert_eq!(a.doc().style.len(), MAX_TEXT - 2);
+        assert!(a.doc().text == prefix);
+    }
+
+    #[test]
+    fn dropped_picture_is_applied_before_quick_close() {
+        let mut a = Editor::new();
+        a.input(RawInput {
+            events: vec![key(Key::W)],
+            dropped_files: vec![DroppedFile {
+                path: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/stickycraft.png")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(a.app.book.notes[0].images.len(), 1);
+        assert!(!a.app.book.notes[0].open);
+    }
+
+    #[test]
+    fn unsaved_editor_keeps_text_and_history_until_close_succeeds() {
+        use std::fs;
+        let mut a = Editor::new();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("editor-retry-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        a.app.store = Some(Store::open_in(path.clone()).unwrap());
+        assert!(a.app.flush());
+        let temp = path.join("notizen.tmp");
+        fs::write(&temp, b"busy").unwrap();
+        a.draw(vec![Event::Text("Behalten".into()), key(Key::W)]);
+        assert!(a.app.book.notes[0].open && a.app.save_error.is_some());
+        assert_eq!(a.doc().text, "Behalten");
+        assert!(!a.app.editors[&1].undo.is_empty());
+        assert!(a.app.editors[&1].notice.is_some());
+        fs::remove_file(temp).unwrap();
+        a.draw(vec![key(Key::W)]);
+        assert!(!a.app.book.notes[0].open && a.app.save_error.is_none());
+        drop(a);
+        let store = Store::open_in(path.clone()).unwrap();
+        let book = store.load().unwrap().unwrap();
+        assert_eq!(book.notes[0].doc.text, "Behalten");
+        assert!(!book.notes[0].open);
+        store.erase().unwrap();
+        drop(store);
+        fs::remove_file(path.join("instanz.lock")).unwrap();
+        fs::remove_dir(path).unwrap();
     }
 }

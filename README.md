@@ -6,7 +6,14 @@ Private, farbige Haftnotizen für Windows 10 und 11 (x64). StickyCraft läuft ei
 
 ![StickyCraft mit vier farbigen Beispielnotizen für Einkauf, Teamrunde, Radtour mit Karte und Geburtstagsfeier](docs/StickyCraft-Notes.png)
 
-## Neu in Version 1.0.1
+## Neu in Version 1.0.2
+
+- **Speichern und Schließen.** StickyCraft verarbeitet ausstehende Eingaben vor dem Schließen. Scheitert das Speichern eines Zettels beim Schließen, bleibt er offen. Behebe die Ursache und drücke **Strg + S** im Zettel oder in der Notizliste.
+- **Checklisten und Formatierung.** Beim Erweitern einer Checkliste bleiben erledigte Aufgaben abgehakt. Die Vorschau berücksichtigt auch Windows-Zeilenumbrüche. Rückgängig trennt eingefügten Text von der vorherigen Eingabe.
+- **Bilder und Sicherungen.** Bilder aus der Zwischenablage lassen sich auch dann einfügen, wenn du Strg zuerst loslässt. Der Import liest UTF-8-Dateien mit und ohne Byte Order Mark. Weitere Änderungen stehen im [Changelog](CHANGELOG.md).
+- **Bestätigungen.** Bei Warnungen ist **Abbrechen** vorausgewählt. Drücke **Esc** zum Abbrechen oder wähle **OK** zum Fortfahren.
+
+## Erste Schritte
 
 Beim ersten Start ist die [Notizliste leer](docs/StickyCraft.png). Klicke auf **Neue Notiz**, auf das Stiftsymbol oder drücke **Strg + N**.
 
@@ -16,7 +23,9 @@ Der persönliche Speicherordner ist **%LOCALAPPDATA%\StickyCraft**. Unter Einste
 
 ## Installieren
 
-1. Starte `StickyCraft-Setup-1.0.1-x64.exe` und bestätige die Windows-Abfrage für Administratorrechte.
+**Update von 1.0.1.** Beende StickyCraft über **Meine Notizen → … → StickyCraft beenden**. Du kannst das neue Setup direkt über die vorhandene Installation ausführen. Deine Notizen bleiben im bisherigen Profil. Ein zusätzlicher Import würde Kopien anlegen.
+
+1. Starte `StickyCraft-Setup-1.0.2-x64.exe` und bestätige die Windows-Abfrage für Administratorrechte.
 2. Übernimm den vorgeschlagenen Programmordner und wähle bei Bedarf die Desktopverknüpfung.
 3. Öffne StickyCraft im Startmenü. Die App selbst läuft mit normalen Benutzerrechten.
 
@@ -39,7 +48,8 @@ Das Setup enthält die Anwendung, die Datenschutzhinweise und die Lizenztexte. D
 | Strg + H | Vom Zettel zur Liste wechseln |
 | Strg + W | Zettelfenster schließen |
 | Strg + D | Notiz löschen |
-| Strg + S | Sofort speichern |
+| Strg + S | Sofort speichern oder nach einem Fehler erneut versuchen |
+| Strg + V, Umschalt + Einfg | Text oder ein Bild aus der Zwischenablage einfügen |
 | Strg + B, I, U, T | Fett, kursiv, unterstrichen, durchgestrichen |
 | Strg + Umschalt + F, K, U | Fett, kursiv, unterstrichen |
 | Strg + Umschalt + L | Aufzählung |
@@ -53,7 +63,7 @@ Die Deinstallation lässt deine Notizen bestehen. Zum Löschen des Bestands verw
 
 ### Technische Grenzen
 
-Bis zu 32 Zettelfenster gleichzeitig, 160.000 Zeichen je Notiz und insgesamt 60 MiB eingebettete PNG-Bilddaten. Unterstützt werden PNG, JPEG und WebP bis 20 MiB, 8.192 Pixel je Seite und 24 Megapixel. Bilder werden auf eine maximale Kantenlänge von 2.048 Pixeln verkleinert. Die lokale Datei darf höchstens 256 MiB groß sein. Beim Andocken orientiert sich die Liste am primären Windows-Arbeitsbereich.
+Bis zu 100.000 Notizen, 32 Zettelfenster gleichzeitig, 160.000 Zeichen je Notiz und insgesamt 60 MiB eingebettete PNG-Bilddaten. Unterstützt werden PNG, JPEG und WebP bis 20 MiB, 8.192 Pixel je Seite und 24 Megapixel. Für die dekodierten Bilddaten gilt zusätzlich eine Grenze von 128 MiB je Bild. Bilder werden auf eine maximale Kantenlänge von 2.048 Pixeln verkleinert. Für die lokale Datei und für JSON-Sicherungen gelten jeweils höchstens 256 MiB. Beim Andocken orientiert sich die Liste am primären Windows-Arbeitsbereich.
 
 ## Aus dem Quellcode bauen
 

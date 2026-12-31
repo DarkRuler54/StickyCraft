@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use std::{fs, path::Path};
 
 // Test-only fixtures for old documents and interaction tests.
 fn populated() -> Book {
@@ -31,6 +31,14 @@ struct Surface {
     small: bool,
 }
 impl Surface {
+    fn filtered_ids(&self) -> Vec<u64> {
+        self.s
+            .book
+            .filtered_indices(&self.s.query, self.s.filter)
+            .into_iter()
+            .map(|index| self.s.book.notes[index].id)
+            .collect()
+    }
     fn new(book: Book) -> Self {
         let ctx = Context::default();
         ctx.set_embed_viewports(true);
@@ -151,7 +159,7 @@ fn gui_new_search_escape_filter_settings() {
     a.step(false);
     a.key(false, Key::F, true);
     a.typein(false, "HAFER");
-    assert_eq!(a.s.book.filtered(&a.s.query, None), vec![2]);
+    assert_eq!(a.filtered_ids(), vec![2]);
     a.key(false, Key::Escape, false);
     assert!(a.s.query.is_empty());
     a.click(false, 322., 130.);
@@ -220,8 +228,10 @@ fn list_show_hide_and_individual_pin() {
     a.s.pin(&a.ctx, 3);
     a.s.action(&a.ctx, Action::Hide);
     assert!(a.s.book.notes.iter().all(|n| !n.open));
-    assert_eq!(a.s.book.filtered("", None)[0], 3);
-    assert_eq!(a.s.book.filtered("ü", Some(3)), vec![3]);
+    assert_eq!(a.filtered_ids()[0], 3);
+    a.s.query = "ü".into();
+    a.s.filter = Some(3);
+    assert_eq!(a.filtered_ids(), vec![3]);
 }
 #[test]
 fn rich_unicode_and_lists() {
@@ -838,4 +848,265 @@ fn repeat_create_close_delete_relaunch_with_no_demo_data() {
     }
     drop(b);
     assert!(profile.launch().s.book.notes.is_empty());
+}
+
+#[test]
+fn card_click_uses_exact_line_endings_after_unicode() {
+    for (text, expected) in [
+        (
+            " \n🎒 Tour\r\n☐ Füße\r\n☐ Bär\n☐ Eis",
+            " \n🎒 Tour\r\n☐ Füße\r\n☑ Bär\n☐ Eis",
+        ),
+        ("🌴\nMorgen\r\n☑ Termin", "🌴\nMorgen\r\n☐ Termin"),
+    ] {
+        let mut book = Book::default();
+        let id = book.create(1);
+        let note = book.get_mut(id).unwrap();
+        note.doc = Rich::from(text);
+        note.open = false;
+        let old_style = note.doc.style.clone();
+        let mut a = Surface::new(book);
+        a.step(false);
+        a.click(false, 39., 272.);
+        let note = a.s.book.get(id).unwrap();
+        assert_eq!(note.doc.text, expected);
+        assert_eq!(note.doc.style, old_style);
+        assert!(!note.open);
+    }
+}
+
+#[test]
+fn first_line_tasks_use_exact_offsets_after_windows_line_breaks() {
+    let mut book = Book::default();
+    let id = book.create(2);
+    book.get_mut(id).unwrap().doc = Rich::from("\t☑ Kirschen 🍒\r\n☐ Äpfel\r\n☐ Melone");
+    let mut a = Surface::new(book);
+    a.step(false);
+    a.click(false, 39., 268.);
+    assert_eq!(
+        a.s.book.notes[0].doc.text,
+        "\t☑ Kirschen 🍒\r\n☐ Äpfel\r\n☑ Melone"
+    );
+}
+
+#[test]
+fn full_book_rejects_new_notes_without_breaking_save_or_existing_windows() {
+    let mut b = Book::default();
+    for i in 0..MAX_NOTES {
+        b.create(i % 7);
+        b.notes.last_mut().unwrap().open = false;
+    }
+    let mut a = Surface::new(b);
+    let next = a.s.book.next;
+    a.s.action(&a.ctx, Action::New);
+    assert_eq!(a.s.book.next, next);
+    assert!(a.s.book.validate().is_ok());
+    a.s.action(&a.ctx, Action::Snip);
+    assert!(a.s.snipping.is_none());
+    a.s.open(&a.ctx, 1);
+    assert!(a.s.book.notes[0].open);
+}
+
+#[test]
+fn large_list_renders_and_opens_the_first_matching_pinned_note() {
+    let mut book = Book::default();
+    for i in 0..10_000 {
+        let id = book.create(i % 7);
+        let n = book.notes.last_mut().unwrap();
+        n.doc = Rich::from(&format!("Termin {id}\nEinkauf\n☐ Brot"));
+        n.pinned = id == 501;
+        n.open = false;
+    }
+    let mut a = Surface::new(book);
+    let start = Instant::now();
+    a.step(false);
+    eprintln!("10k list, first frame: {:?}", start.elapsed());
+    a.key(false, Key::F, true);
+    a.typein(false, "TERMIN 50");
+    a.key(false, Key::Enter, false);
+    assert!(a.s.book.get(501).unwrap().open);
+    assert_eq!(a.s.book.notes.iter().filter(|n| n.open).count(), 1);
+}
+
+#[test]
+fn retry_and_shortcut_save_from_list_after_a_write_error() {
+    let profile = Profile::new();
+    let mut a = profile.launch();
+    a.s.book.create(3);
+    let temp = a.s.store.as_ref().unwrap().dir().join("notizen.tmp");
+    fs::write(&temp, b"blocked").unwrap();
+    a.s.changed();
+    assert!(!a.s.flush());
+    fs::remove_file(temp).unwrap();
+    a.key(false, Key::S, true);
+    assert!(a.s.save_error.is_none());
+    drop(a);
+    assert_eq!(profile.launch().s.book.notes.len(), 1);
+}
+
+#[test]
+fn application_exit_waits_for_pending_multiline_input() {
+    let profile = Profile::new();
+    let mut a = profile.launch();
+    a.s.action(&a.ctx, Action::New);
+    a.step(true);
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    a.draw(
+        true,
+        vec![
+            Event::Text("☐ Eins".into()),
+            enter.clone(),
+            Event::Text("Zwei".into()),
+            enter,
+            Event::Text("Drei".into()),
+        ],
+    );
+    a.s.close(&a.ctx);
+    assert!(a.s.exit_requested && !a.s.exiting);
+    for _ in 0..4 {
+        if a.s.exit_requested {
+            a.step(true);
+            a.s.close(&a.ctx);
+        }
+    }
+    assert!(a.s.exiting && !a.s.exit_requested);
+    drop(a);
+    assert_eq!(
+        profile.launch().s.book.notes[0].doc.text,
+        "☐ Eins\n☐ Zwei\n☐ Drei"
+    );
+}
+
+#[test]
+fn compact_search_stays_visible_when_typing() {
+    let mut a = Surface::new(populated());
+    a.small = true;
+    a.step(false);
+    a.key(false, Key::F, true);
+    for _ in 0..12 {
+        a.step(false);
+    }
+    a.typein(false, "milch");
+    for _ in 0..12 {
+        a.step(false);
+    }
+    let search = a.ctx.read_response(Id::new("search")).unwrap();
+    assert!(
+        search.rect.top() >= 52. && search.rect.bottom() <= 117.,
+        "{:?}",
+        search.rect
+    );
+    assert_eq!(a.filtered_ids(), [2]);
+    a.key(false, Key::Enter, false);
+    assert!(a.s.book.get(2).unwrap().open);
+}
+
+#[test]
+fn scrolled_cards_keep_hit_targets_after_clearing_filter() {
+    let mut book = Book::default();
+    for i in 1..=90 {
+        book.create(0);
+        let note = book.notes.last_mut().unwrap();
+        note.doc = Rich::from(&format!("Zettel {i}"));
+        note.open = false;
+        note.edited = i;
+    }
+    let mut a = Surface::new(book);
+    a.step(false);
+    let scroll = || {
+        vec![
+            Event::PointerMoved(pos2(80., 300.)),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -890.),
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    a.draw(false, scroll());
+    for _ in 0..24 {
+        a.step(false);
+    }
+    a.click(false, 100., 224.);
+    assert!(a.s.book.get(80).unwrap().open);
+    a.key(false, Key::F, true);
+    a.typein(false, "Zettel");
+    a.draw(false, scroll());
+    for _ in 0..24 {
+        a.step(false);
+    }
+    a.key(false, Key::Escape, false);
+    a.step(false);
+    a.click(false, 100., 224.);
+    assert!(a.s.book.get(90).unwrap().open);
+}
+
+#[test]
+fn closing_from_list_also_keeps_unsaved_editor_on_error() {
+    let profile = Profile::new();
+    let mut a = profile.launch();
+    a.s.action(&a.ctx, Action::New);
+    a.step(true);
+    a.typein(true, "Noch nicht gespeichert");
+    let temp = a.s.store.as_ref().unwrap().dir().join("notizen.tmp");
+    fs::write(&temp, b"blocked").unwrap();
+    a.step(false);
+    a.click(false, 319., 221.);
+    a.click(false, 158., 300.);
+    assert!(a.s.save_error.is_some());
+    assert!(a.s.book.notes[0].open);
+    fs::remove_file(temp).unwrap();
+    a.key(false, Key::S, true);
+    assert!(a.s.save_error.is_none());
+    drop(a);
+    let b = profile.launch();
+    assert!(b.s.book.notes[0].open);
+    assert_eq!(b.s.book.notes[0].doc.text, "Noch nicht gespeichert");
+}
+
+#[test]
+fn card_close_and_hide_all_finish_queued_edits_before_exit() {
+    for hide_all in [false, true] {
+        let profile = Profile::new();
+        let mut a = profile.launch();
+        a.s.action(&a.ctx, Action::New);
+        a.step(true);
+        a.draw(
+            true,
+            vec![
+                Event::Text("☐ Apfel".into()),
+                Event::Key {
+                    key: Key::Enter,
+                    physical_key: Some(Key::Enter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Text("Birne".into()),
+            ],
+        );
+        if hide_all {
+            a.s.action(&a.ctx, Action::Hide);
+        } else {
+            a.s.close_note(&a.ctx, 1);
+        }
+        a.s.close(&a.ctx);
+        for _ in 0..4 {
+            if a.s.exit_requested {
+                a.step(true);
+                a.s.close(&a.ctx);
+            }
+        }
+        assert!(a.s.exiting);
+        drop(a);
+        let b = profile.launch();
+        assert_eq!(b.s.book.notes[0].doc.text, "☐ Apfel\n☐ Birne");
+        assert!(!b.s.book.notes[0].open);
+    }
 }

@@ -54,9 +54,7 @@ impl Picture {
     pub fn new(id: u64, image: RgbaImage) -> Result<Self, String> {
         check_size(image.width(), image.height())?;
         let image = if image.width().max(image.height()) > STORED_EDGE {
-            DynamicImage::ImageRgba8(image)
-                .thumbnail(STORED_EDGE, STORED_EDGE)
-                .into_rgba8()
+            thumbnail(&image)
         } else {
             image
         };
@@ -75,6 +73,39 @@ impl Picture {
             - usize::from(self.png_base64.ends_with('='))
             - usize::from(self.png_base64.ends_with("=="))
     }
+}
+
+// Downscale in one pass, weighting RGB by opacity. Averaging the four
+// channels independently lets hidden colors bleed into transparent edges.
+fn thumbnail(image: &RgbaImage) -> RgbaImage {
+    let (w, h) = image.dimensions();
+    let edge = w.max(h);
+    let scaled = |side: u32| ((side * STORED_EDGE + edge / 2) / edge).max(1);
+    let (width, height) = (scaled(w), scaled(h));
+    RgbaImage::from_fn(width, height, |x, y| {
+        let left = (x * w).div_ceil(width);
+        let right = ((x + 1) * w).div_ceil(width);
+        let top = (y * h).div_ceil(height);
+        let bottom = ((y + 1) * h).div_ceil(height);
+        let mut rgb = [0u32; 3];
+        let mut alpha = 0u32;
+        for row in top..bottom {
+            for col in left..right {
+                let pixel = image[(col, row)];
+                let a = u32::from(pixel[3]);
+                alpha += a;
+                for (sum, &channel) in rgb.iter_mut().zip(pixel.0.iter()) {
+                    *sum += u32::from(channel) * a;
+                }
+            }
+        }
+        if alpha == 0 {
+            return image::Rgba([0; 4]);
+        }
+        let count = (right - left) * (bottom - top);
+        let [r, g, b] = rgb.map(|sum| ((sum + alpha / 2) / alpha) as u8);
+        image::Rgba([r, g, b, ((alpha + count / 2) / count) as u8])
+    })
 }
 
 fn write_png<S: Serializer>(s: &str, serializer: S) -> Result<S::Ok, S::Error> {
@@ -108,7 +139,7 @@ fn encode_png(image: &RgbaImage) -> Result<Arc<str>, String> {
     Ok(base64(&png).into())
 }
 
-fn check_size(w: u32, h: u32) -> Result<(), String> {
+pub(crate) fn check_size(w: u32, h: u32) -> Result<(), String> {
     if w == 0 || h == 0 {
         return Err(INVALID.into());
     }
@@ -123,7 +154,10 @@ fn decode(bytes: &[u8], stored: bool) -> Result<RgbaImage, String> {
         return Err(LARGE.into());
     }
     let format = match image::guess_format(bytes) {
-        Ok(ImageFormat::Png) => ImageFormat::Png,
+        Ok(ImageFormat::Png) => {
+            check_png_end(bytes)?;
+            ImageFormat::Png
+        }
         Ok(ImageFormat::Jpeg) if !stored => ImageFormat::Jpeg,
         Ok(ImageFormat::WebP) if !stored => {
             check_riff(bytes)?;
@@ -152,6 +186,24 @@ fn decode(bytes: &[u8], stored: bool) -> Result<RgbaImage, String> {
     let mut image = DynamicImage::from_decoder(decoder).map_err(|_| INVALID)?;
     image.apply_orientation(orientation);
     Ok(image.into_rgba8())
+}
+
+// The decoder may stop after the last row, accepting even a truncated
+// backup. Walk chunk boundaries to the required zero-length IEND chunk.
+fn check_png_end(bytes: &[u8]) -> Result<(), String> {
+    const END: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
+    let mut chunks = bytes.get(8..).ok_or(INVALID)?;
+    while let Some(header) = chunks.first_chunk::<8>() {
+        if &header[4..] == b"IEND" {
+            return chunks
+                .starts_with(END)
+                .then_some(())
+                .ok_or_else(|| INVALID.into());
+        }
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        chunks = chunks.get(12 + len..).ok_or(INVALID)?;
+    }
+    Err(INVALID.into())
 }
 
 // Bound every declared WebP metadata block before asking for EXIF orientation.
@@ -329,5 +381,63 @@ mod tests {
                 .as_path()
         )
         .is_err());
+    }
+
+    #[test]
+    fn scaling_does_not_mix_hidden_colors_into_visible_pixels() {
+        let input = RgbaImage::from_fn(4096, 2, |x, _| {
+            if x % 2 == 0 {
+                Rgba([255, 0, 0, 0])
+            } else {
+                Rgba([0, 90, 234, 255])
+            }
+        });
+        let thumbnail = Picture::new(1, input).unwrap().decoded().unwrap();
+        assert_eq!(thumbnail.dimensions(), (2048, 1));
+        assert_eq!(thumbnail[(0, 0)], Rgba([0, 90, 234, 128]));
+    }
+
+    #[test]
+    fn scaling_preserves_thin_portraits_and_translucent_pixel_values() {
+        let tint = Rgba([251, 17, 103, 1]);
+        for (w, h, expected) in [
+            (1, 8192, (1, 2048)),
+            (4097, 7, (2048, 3)),
+            (3, 4096, (2, 2048)),
+        ] {
+            let picture = Picture::new(1, RgbaImage::from_pixel(w, h, tint)).unwrap();
+            let output = picture.decoded().unwrap();
+            assert_eq!(output.dimensions(), expected);
+            assert!(output.pixels().all(|pixel| *pixel == tint));
+        }
+    }
+
+    #[test]
+    fn visible_rgba_pixels_survive_while_extra_buffer_and_png_data_are_stripped() {
+        let mut bytes = vec![37, 76, 254, 228];
+        bytes.extend_from_slice(b"unused buffer");
+        let input = RgbaImage::from_raw(1, 1, bytes).unwrap();
+        let picture = Picture::new(1, input).unwrap();
+        assert_eq!(picture.decoded().unwrap().as_raw(), &[37, 76, 254, 228]);
+        let mut png = unbase64(&picture.png_base64).unwrap();
+        png.extend_from_slice(b"trailing metadata");
+        let data = serde_json::json!({"id": 1, "png_base64": base64(&png)});
+        assert_eq!(serde_json::from_value::<Picture>(data).unwrap(), picture);
+    }
+
+    #[test]
+    fn reject_incomplete_png_in_a_backup() {
+        let png = encode_png(&RgbaImage::new(2, 2)).unwrap();
+        let bytes = unbase64(&png).unwrap();
+        for missing in [1, 12] {
+            let text = base64(&bytes[..bytes.len() - missing]);
+            let backup = serde_json::json!({"id": 1, "png_base64": text});
+            assert!(serde_json::from_value::<Picture>(backup).is_err());
+        }
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(decode(&damaged, false).is_err());
+        damaged[8..12].fill(255);
+        assert!(decode(&damaged, false).is_err());
     }
 }

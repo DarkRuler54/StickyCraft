@@ -1,6 +1,6 @@
 ﻿; Compile with Inno Setup 7 from this folder or use build.py.
 #ifndef ProductVersion
-  #define ProductVersion "1.0.1"
+  #define ProductVersion "1.0.2"
 #endif
 
 [Setup]

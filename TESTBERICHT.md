@@ -1,53 +1,46 @@
-# StickyCraft 1.0.1 · Prüfbericht
+# StickyCraft 1.0.2 · Prüfbericht
 
-**Stand 26. Dezember 2026, Windows x64.** 51 automatisierte Prüfungen bestanden im Entwicklungs- und Freigabeprofil. Die statische Rust-Prüfung mit Clippy und als Fehler behandelten Warnungen bestand. Die Tests verwendeten künstliche Inhalte und separate Testordner.
+**31. Dezember 2026 · Windows x64**  
+Ausgangspunkt war der für GitHub vorbereitete Quellstand 1.0.1. Die 51 vorhandenen Rust-Tests bestanden bereits vor den Änderungen. Version 1.0.2 umfasst 32 zusätzliche Tests. **Alle 83 Tests bestanden im Entwicklungs- und im Freigabeprofil.** Die beiden Läufe prüfen dieselben Fälle.
 
-## Schwerpunkt dieser Version
+## Tests mit der installierten App
 
-- Ein Erststart und der automatische Bildmodus beginnen ohne Notizen. Der Klick auf das Stiftsymbol erzeugte den ersten leeren Zettel. Nach dem Speichern und Wiederöffnen stand nur der selbst eingegebene Text in der Liste.
-- Ein verschlüsselter Testbestand mit den Beispielen aus Version 1.0.0 wurde zweimal geöffnet. Die unveränderten Beispiele verschwanden beim ersten Durchlauf. Der zweite Durchlauf erforderte keine weitere Bereinigung. Einstellungen, geänderte Aufgaben und Bilder blieben erhalten.
-- Sieben Varianten schützten eigene oder veränderte Zettel vor einer irrtümlichen Entfernung, darunter gleicher Wortlaut ohne Beispielmarkierung, geänderte Formatierung und eine hinzugefügte Grafik.
-- Der Import eines alten JSON-Exports übernahm nur den eigenen Zettel und behielt die bereits vorhandenen Notizen. Eine alte Sicherung mit ausschließlich unveränderten Beispielen fügte nichts hinzu.
-- Zwei simulierte lokale Profile mit Unicode-Ordnernamen wurden getrennt beschrieben, wieder geöffnet und geleert. Beide Tests liefen unter demselben Windows-Konto. Ein Wechsel zwischen zwei echten Windows-Konten wurde nicht geprüft.
-- 25 Zettel wurden nacheinander angelegt, beschrieben, geschlossen, wieder geladen und einzeln gelöscht. Die Liste blieb nach dem Neustart leer. Das vollständige Zurücksetzen entfernte den Suchverlauf, offene Zustände und Benutzereinstellungen.
-- Die Prüfung simulierter Schreibfehler und defekter Dateien schützte die bestehende Datei. Das Programm weicht bei einem ungeeigneten Profilordner auf keinen gemeinsamen Speicherort aus.
+Die Bedienungstests liefen mit dem regulären x64-Setup in einer separaten Windows Sandbox. Netzwerk, Mikrofon, Kamera und die gemeinsame Zwischenablage mit dem Host waren deaktiviert. Alle Notizen und Profile waren Testdaten. Die Skripte bedienten die sichtbaren Fenster mit Maus und Tastatur und prüften zusätzlich die gespeicherten Inhalte über die Windows-Datenschutz-API im Gastkonto.
 
-## Geprüfte Abläufe
+| Prüfung | Beobachtung |
+| --- | --- |
+| Update von 1.0.1 | Die SHA-256-Prüfsumme der Profildatei vor und direkt nach dem Setup war identisch. Beim Öffnen stimmten Texte, Formatierungen, Bilder, Farben und Anheftungen aller 13 Testnotizen mit dem vorherigen Stand überein. |
+| Tastatur und Fenster | Strg+W schloss nur den Zettel. Eine zweite gestartete Instanz verwendete die laufende App. Das Andocken, der Wechsel des Designs sowie Einstellungen für Farbe und Schriftgröße wurden geprüft. |
+| Bearbeiten und Suchen | Eingaben mit Umlauten, Eurozeichen, japanischem Text und Emoji blieben erhalten. Fett, kursiv und unterstrichen wurden an den gespeicherten Zeichen geprüft. Die Suche öffnete mit der Eingabetaste den passenden Zettel. |
+| Aufgaben | Eine Liste aus drei Einträgen wurde über die Werkzeugleiste und die Eingabetaste erstellt. Ein Klick in der Vorschau hakte gezielt die mittlere Aufgabe ab. |
+| Bilder | PNG über den Dateidialog, vergrößerte Vorschau und Schließen per Esc gelangen. Strg+V und Umschalt+Einfg fügten je genau ein Bild ein. Auch beim Loslassen von Strg vor V erschien das Bild genau einmal. |
+| Bildschirmaufnahme | Esc brach die Auswahl ohne neue Notiz ab. Ein von rechts unten nach links oben gezogener Ausschnitt ergab genau ein Bild mit 121 × 79 Pixeln. |
+| Speicherfehler | Eine exklusiv gesperrte temporäre Datei verhinderte das Speichern. Der Zettel blieb offen, der bisherige Dateistand lesbar. Nach Freigabe speicherte das Schließen den vollständigen Text. |
+| Beschädigte Datei | Ein künstlich beschädigtes Profil blieb beim fehlgeschlagenen Start unverändert. Nach manuellem Zurückkopieren der intakten Testdatei ließen sich alle elf damaligen Notizen wieder öffnen. |
+| Export und Import | Die JSON-Ausgabe entsprach den gespeicherten Daten. Der Import in einen bestehenden Bestand ergänzte Kopien mit neuen Kennungen. Im ersten Durchlauf blieben elf wiederhergestellte Notizen nach dem Neustart erhalten. Im Abschlusstest wurden 13 Notizen exportiert, das Testprofil in der App geleert und alle 13 Notizen mit Text, Formatierung und Bildern erneut importiert. |
+| Wiederholte Bedienung | Die Bildschirmaufnahme ließ sich nach Esc dreimal an derselben Mausposition starten. Auch der Löschdialog öffnete sich dreimal in Folge an derselben Stelle. Esc und die Eingabetaste bei vorausgewähltem Abbrechen ließen den Bestand unverändert. |
 
-| Bereich | Ergebnis |
-|---|---|
-| Fensterstart | Craft Anything hat die App über den Bildmodus gestartet, eine leere Notizliste mit 360 × 691 Bildpunkten und dem Zähler 0 angezeigt und den Test beendet. Die Aufnahme wurde visuell geprüft. |
-| Liste | Simulierte Klicks und Tastatureingaben prüfen neue Zettel, Suche, Esc, Farbfilter, Menü, Checklisten, Einstellungen und das Ein- und Ausblenden aller Zettel. |
-| Einzelne Zettel | Die echten egui-Bedienfunktionen erhielten simulierte Maus- und Tastaturereignisse. Zwei getrennte Fensterkontexte behielten ihren Text und ihre Position. Ein Zettel ließ sich unabhängig schließen. |
-| Texte | Formatierung, deutsche Tastenkürzel, Rückgängig, Wiederholen, Einfügen, Ausschneiden, Sonderzeichen, ein Test mit 2.500 gemischten Änderungen und einer mit 10.000 Listenzeilen bestanden. |
-| Speicherung | Windows hat den Testbestand über DPAPI verschlüsselt und erneut entschlüsselt. Nach dem Schließen des Speichers wurden Text, Bild, Formatierung, Fensterposition und Anheftung wieder geladen und nach einer Löschung erneut kontrolliert. |
-| Störungen | Paralleler Zugriff, defekte Daten, verwaiste temporäre Dateien, abgebrochene Erst- und Folgespeicherungen, externe Änderungen und ein überlanger Einfügeversuch wurden geprüft. |
-| Übertragung | JSON-Export, Schutz vor Überschreiben, sichere Fehlerbehandlung bei ungültigen Importen und Vergabe neuer Kennungen bestanden. |
-| Bilder | PNG, JPEG, WebP, Drehung nach EXIF, Entfernung von Metadaten, Größenbegrenzung und ungültige Daten wurden geprüft. Auswahlecken und Farbumwandlung nutzten synthetische Bilddaten. |
-| Verteilung | Architektur, Version und direkte DLL-Abhängigkeiten wurden für App und Setup geprüft. Es wurde keine separat benötigte C++-Laufzeit erkannt. Eine isolierte Testvariante hat vier Dateien in einen leeren Ordner und danach über simulierte Altdateien entpackt. Alle acht SHA-256-Vergleiche waren erfolgreich. Die getrennte Profildatei blieb bei beiden Durchläufen unverändert. |
-| Lokale Pfade | Die Freigabe wurde mit neutralen Compilerpfaden erstellt. Die nachgelagerte Prüfung fand keine lokalen Profil- oder Projektpfade in den geprüften Auslieferungsdateien. |
+## Installation und Deinstallation
 
-## Änderungen in 1.0.1
+- Die installierte Programmdatei, die Datenschutzhinweise und beide Lizenzdateien stimmten per SHA-256 mit den vier Eingabedateien des Setups überein. Startmenü, optionale Desktopverknüpfung und Version im Deinstallationseintrag wurden geprüft.
+- Der Versuch, Version 1.0.1 über 1.0.2 zu installieren, wurde abgewiesen. Programmversion und Profildatei blieben unverändert.
+- Die Deinstallation entfernte Programm, Verknüpfungen und Registrierungseintrag. Die Prüfsummen von Testprofil und separatem Export änderten sich nicht.
+- Nach einer Neuinstallation ohne Desktopverknüpfung standen die 13 Notizen wieder zur Verfügung. Auch die abschließende Deinstallation ließ Profil und Export bestehen.
 
-- Letzter Tastendruck und Einfügen wurden gemeinsam mit Strg + W im selben Fensterdurchlauf getestet. Der Editor verarbeitet jetzt beide vor dem Schließen.
-- Eine Löschung wird erst nach erfolgreichem Speichern in der Notizliste sichtbar. Nach einem Schreibfehler ließ sie sich erneut ausführen.
-- Die bisherige Schaltfläche für das Entfernen der Beispiele entfällt. Der Profilordner lässt sich in den Einstellungen kopieren.
+## Zusätzliche automatisierte Prüfungen
 
-## Weiterhin geprüfte Korrekturen
+- **Eingabereihenfolge.** Mehrere Tastendrücke in einem Bildaufbau, Auswählen mit sofortiger Formatierung, Einfügen und Rückgängigmachen, ein abgelegtes Bild beim Schließen sowie ausstehende Eingaben beim Ausblenden und Beenden.
+- **Listen.** Gemischte Windows- und Unix-Zeilenumbrüche, Unicode vor Kontrollkästchen, bereits erledigte Aufgaben, Suchfeld bei 120 Punkten Fensterhöhe, Scrollposition, Trefferreihenfolge und Öffnen einer angehefteten Notiz aus 10.000 Zetteln.
+- **Grenzwerte.** 160.000 Zeichen je Notiz, 10.000 Zeilen bei der Listenformatierung, 100.000 Notizen im Bestand und höchstens 32 gleichzeitig geöffnete Zettel. Die Tests prüfen unter anderem, dass abgewiesene Aktionen keine vorhandenen Inhalte oder den Wiederholen-Verlauf beschädigen.
+- **Dateien.** Lange lokale Unicode-Pfade, gesperrte und nachträglich veränderte temporäre Dateien, abgebrochene Speichervorgänge, parallele Zugriffe, ungültige Sicherungen, UTF-8 mit Byte Order Mark und Schutz vor Überschreiben.
+- **Grafik.** Transparenz beim Verkleinern, sehr schmale Bilder, fehlerhafte PNG-Endblöcke, JPEG-Ausrichtung, WebP, Bildgrenzen und synthetische Monitorgeometrien mit negativen Koordinaten.
 
-- Menüs blieben nach dem Öffnen nicht sichtbar. Der öffnende Klick schließt das Menü jetzt nicht mehr.
-- Beim dauernden Tippen wurde der Speicherzeitpunkt verschoben. Die erste Änderung startet nun ein festes Zeitfenster von 320 ms. Beim Schließen wird erneut gespeichert.
-- Ein zu langer eingefügter Text konnte abgeschnitten werden. Der Editor lehnt ihn vor dem Ersetzen der Auswahl ab und zeigt die Grenze an.
-- Die Fensteraktivierung und die deutschen Tastenkürzel wurden korrigiert. Die Zwischenablage bietet auch einen direkten Befehl für Bilder.
-- Umfangreiche Listen werden in einem Durchgang formatiert. Die Wiederherstellung begrenzt die Zahl gleichzeitig geöffneter Zettel.
-- Der lokale Benutzername in eingebetteten Rust-Diagnosepfaden wurde durch neutrale Pfade ersetzt.
+## Bau und Paketkontrolle
 
-## Grenzen der Prüfung
+Rustfmt und Clippy mit als Fehler behandelten Warnungen bestanden. Das Setup-Skript prüfte x64-Architektur, Versionsangaben, direkte DLL-Abhängigkeiten und lokale Pfade. Es entpackte die vier Nutzdateien in einem zusätzlichen Testlauf zweimal und verglich alle acht SHA-256-Werte. Die Lizenzhinweise wurden neu erzeugt und waren bytegleich mit dem vorherigen Stand. Der automatische Bildmodus startete mit leerer Liste, beendete sich selbst und legte im dafür vorgesehenen Testprofil keine Daten an.
 
-Es gab kein freigegebenes Referenzbild für einen Pixelvergleich. Ein vollständiger Vergleich mit einer laufenden Referenzanwendung wurde nicht durchgeführt.
+## Grenzen
 
-Die Bedienungstests simulierten Eingaben. Das tatsächliche Verschieben zwischen mehreren physischen Monitoren, das Fotografieren eines realen Desktops, die Systemzwischenablage und das Verhalten bei verschiedenen Grafikkarten wurden nicht vollständig live verifiziert. Der integrierte Bildtest von Craft Anything war erfolgreich.
+Die Windows-Tests wurden schrittweise während der Fehlerbehebung ausgeführt. Die letzte Installationsprüfung verwendete das ausgelieferte Setup. Die Sandbox nutzte die unbeaufsichtigte Installation. Die manuelle Windows-Rechteabfrage wurde nicht geprüft. Weitere Windows-Versionen, unterschiedliche physische Monitore, DPI-Wechsel, verschiedene Grafiktreiber und der Wechsel zwischen echten Windows-Konten sind nicht vollständig abgedeckt. Die Simulation von Dateisperren und beschädigten Dateien ersetzt keinen Stromausfalltest.
 
-Das reguläre Setup fordert über die Inno-Einstellung für Administratorrechte eine Erhöhung an. Geprüft wurde die Entpackung der zugehörigen Nutzdateien in einer Testvariante ohne Systemänderungen. Eine echte Installation, das Bestätigen der Windows-Rechteabfrage, ein Update und die Deinstallation auf einem frischen PC stehen aus. Die [Anleitung für ein separates Testsystem](installer/README.md) dokumentiert diese Schritte. App und Setup sind unsigniert.
-
-Für den konkreten Einsatz liegt keine rechtliche Prüfung der DSGVO-Konformität vor. Die lokalen Schutzmaßnahmen und verbleibenden Verantwortlichkeiten sind in den [Datenschutzhinweisen](DATENSCHUTZ.md) beschrieben.
+StickyCraft und das Setup sind unsigniert. Exportierte JSON-Dateien enthalten lesbare Daten. Hinweise zum Umgang mit Sicherungen stehen in der [Datenschutzerklärung](DATENSCHUTZ.md).

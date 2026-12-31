@@ -10,6 +10,7 @@ pub const UNDERLINE: u8 = 4;
 pub const STRIKE: u8 = 8;
 pub const BULLET: u8 = 16;
 pub const CHECK: u8 = 32;
+pub const MAX_NOTES: usize = 100_000;
 pub const MAX_TEXT: usize = 160_000;
 pub const MAX_MEDIA: usize = 60 * 1024 * 1024;
 
@@ -126,7 +127,11 @@ impl Rich {
             b = adjust(b);
             delta += add as isize - take as isize;
             pos = i + take;
-            if !remove {
+            if !remove && marker(i) == flag {
+                // Extending a checklist must not reset completed tasks.
+                text.extend(&chars[i..pos]);
+                styles.extend_from_slice(&self.style[i..pos]);
+            } else if !remove {
                 text.push_str(if flag == BULLET { "• " } else { "☐ " });
                 styles.extend([self.typing.unwrap_or_else(|| self.at(i)); 2]);
             }
@@ -152,7 +157,9 @@ impl Rich {
         if tag.is_empty() || offset < 2 {
             return None;
         }
-        if offset == 2 && (i == self.style.len() || self.char_range(i..i + 1) == "\n") {
+        if offset == 2
+            && (i == self.style.len() || matches!(self.char_range(i..i + 1), "\n" | "\r"))
+        {
             self.delete_char_range(i - 2..i);
             return Some(i - 2);
         }
@@ -299,18 +306,25 @@ impl Book {
         self.notes.push(Note::new(id, color));
         id
     }
-    pub fn filtered(&self, q: &str, filter: Option<usize>) -> Vec<u64> {
+    // Positions are used only during the current render pass. This avoids
+    // searching the entire book by ID again for every off-screen card.
+    pub fn filtered_indices(&self, q: &str, filter: Option<usize>) -> Vec<usize> {
         let q = q.trim().to_lowercase();
         let mut items = self
             .notes
             .iter()
-            .filter(|n| {
+            .enumerate()
+            .filter(|(_, n)| {
                 filter.is_none_or(|c| n.color == c)
                     && (q.is_empty() || n.doc.text.to_lowercase().contains(&q))
             })
+            .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        items.sort_by_key(|n| std::cmp::Reverse((n.pinned, n.edited, n.id)));
-        items.iter().map(|n| n.id).collect()
+        items.sort_unstable_by_key(|&index| {
+            let n = &self.notes[index];
+            std::cmp::Reverse((n.pinned, n.edited, n.id))
+        });
+        items
     }
     pub fn media_bytes(&self) -> usize {
         self.notes
@@ -346,7 +360,7 @@ impl Book {
         {
             return Err("Diese Version oder Einstellung wird nicht unterstützt.".into());
         }
-        if self.media_bytes() > MAX_MEDIA || self.notes.len() > 100_000 {
+        if self.media_bytes() > MAX_MEDIA || self.notes.len() > MAX_NOTES {
             return Err("Datei zu groß.".into());
         }
         for n in &self.notes {
@@ -368,7 +382,7 @@ impl Book {
         other.validate()?;
         other.clean_legacy_notes();
         if self.media_bytes() + other.media_bytes() > MAX_MEDIA
-            || self.notes.len() + other.notes.len() > 100_000
+            || self.notes.len() + other.notes.len() > MAX_NOTES
         {
             return Err("Zu wenig Platz für diesen Import.".into());
         }
@@ -386,5 +400,31 @@ impl Book {
             self.notes.push(n);
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applying_a_checklist_to_a_mixed_selection_preserves_completed_items() {
+        let mut d = Rich::from("☑ Öl\nButter\n☐ 魚");
+        d.style[0] = STRIKE;
+        d.style[12] = UNDERLINE;
+        let range = d.toggle(0..d.style.len(), CHECK);
+        assert_eq!(d.text, "☑ Öl\n☐ Butter\n☐ 魚");
+        assert_eq!(d.style[0], STRIKE);
+        assert_eq!(d.style[14], UNDERLINE);
+        assert_eq!(range, 2..d.style.len());
+        d.toggle(range, CHECK);
+        assert_eq!(d.text, "Öl\nButter\n魚");
+    }
+
+    #[test]
+    fn empty_task_ends_the_list_before_a_windows_line_break() {
+        let mut d = Rich::from("☐ \r\nNächste Zeile");
+        assert_eq!(d.next_item(2), Some(0));
+        assert_eq!(d.text, "\r\nNächste Zeile");
     }
 }

@@ -1,4 +1,4 @@
-# StickyCraft 1.0.1 · Datenschutz
+# StickyCraft 1.0.2 · Datenschutz
 
 ## Was bleibt auf diesem PC?
 

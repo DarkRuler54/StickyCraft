@@ -13,18 +13,17 @@ use media::Picture;
 use model::*;
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
-use storage::Store;
+use storage::{read_import, write_export, Store};
 use ui::{Theme, *};
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::RECT,
         Graphics::Gdi::*,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::*},
     },
 };
 
@@ -72,21 +71,58 @@ fn activate_existing() -> bool {
         true
     }
 }
+// A modal window clears egui's pointer position. winit can then filter
+// the first move as a duplicate when the mouse hasn't moved at all.
+thread_local! {
+    static REFRESH_ON_CLICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn modal<T>(show: impl FnOnce() -> T) -> T {
+    let result = show();
+    REFRESH_ON_CLICK.set(true);
+    result
+}
+fn refresh_after_modal(msg: &MSG) {
+    if !matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN)
+        || !REFRESH_ON_CLICK.replace(false)
+        || msg.hwnd.is_null()
+    {
+        return;
+    }
+    // SAFETY: only refresh this UI thread's active window, before dispatch
+    // of the actual press. The adjacent client coordinate defeats winit's
+    // deduplication. No system cursor movement or button event is generated.
+    unsafe {
+        if msg.hwnd == GetActiveWindow() {
+            SendMessageW(msg.hwnd, WM_MOUSEMOVE, 0, msg.lParam ^ 1);
+            SendMessageW(msg.hwnd, WM_MOUSEMOVE, 0, msg.lParam);
+        }
+    }
+}
 fn ask(title: &str, description: &str) -> bool {
-    rfd::MessageDialog::new()
-        .set_title(title)
-        .set_description(description)
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .set_level(rfd::MessageLevel::Warning)
-        .show()
-        == rfd::MessageDialogResult::Yes
+    // A native Yes/No box ignores Escape. Make cancellation both available
+    // and the default, especially for permanent deletion and unsaved edits.
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let title = wide(title);
+    let text = wide(description);
+    // SAFETY: both terminated strings outlive the modal call. The owner
+    // belongs to the calling UI thread, which also handles pinned notes.
+    modal(|| unsafe {
+        MessageBoxW(
+            GetActiveWindow(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON2,
+        ) == IDOK
+    })
 }
 fn err(s: &str) {
-    rfd::MessageDialog::new()
-        .set_title(BRAND)
-        .set_description(s)
-        .set_level(rfd::MessageLevel::Error)
-        .show();
+    modal(|| {
+        rfd::MessageDialog::new()
+            .set_title(BRAND)
+            .set_description(s)
+            .set_level(rfd::MessageLevel::Error)
+            .show()
+    });
 }
 fn shot_arg() -> Option<PathBuf> {
     let mut a = std::env::args_os();
@@ -169,6 +205,16 @@ fn launch(shot: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport,
         vsync: true,
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(|message| {
+                // winit passes a valid MSG from this application's event loop.
+                let message = unsafe { &*message.cast::<MSG>() };
+                refresh_after_modal(message);
+                editor::observe_paste(message);
+                false // Keep normal event dispatch, including text paste.
+            });
+        })),
         ..Default::default()
     };
     eframe::run_native(
@@ -259,6 +305,7 @@ struct Sticky {
     search: bool,
     reset_scroll: bool,
     snipping: Option<Instant>,
+    exit_requested: bool,
     exiting: bool,
 }
 impl Sticky {
@@ -291,6 +338,7 @@ impl Sticky {
             search: false,
             reset_scroll: false,
             snipping: None,
+            exit_requested: false,
             exiting: false,
         };
         s.action(ctx, Action::Restore);
@@ -321,6 +369,20 @@ impl Sticky {
         if self.exiting {
             return;
         }
+        // A note may have deferred a shortcut until TextEdit reports its
+        // updated selection. Finish that input before the final save.
+        self.exit_requested = self.book.notes.iter().any(|n| {
+            n.open
+                && self
+                    .editors
+                    .get(&n.id)
+                    .is_some_and(editor::Edit::has_pending_input)
+        });
+        if self.exit_requested {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.request_repaint();
+            return;
+        }
         if self.save_error.is_some() {
             self.changed();
         }
@@ -343,7 +405,7 @@ impl Sticky {
         self.menu = None;
         match action {
             Action::New | Action::Add => {
-                if !self.can_open() {
+                if !self.can_create() {
                     return;
                 }
                 let color = self.filter.unwrap_or(self.book.default_color);
@@ -354,7 +416,7 @@ impl Sticky {
                 self.open(ctx, id);
             }
             Action::Snip => {
-                if self.shot.is_some() || !self.can_open() {
+                if self.shot.is_some() || !self.can_create() {
                     return;
                 }
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -384,6 +446,15 @@ impl Sticky {
                     return;
                 }
                 for n in &mut self.book.notes {
+                    if !opening
+                        && n.open
+                        && self
+                            .editors
+                            .get_mut(&n.id)
+                            .is_some_and(editor::Edit::defer_close)
+                    {
+                        continue;
+                    }
                     n.open = opening;
                     if opening {
                         ctx.send_viewport_cmd_to(viewport(n.id), ViewportCommand::Minimized(false));
@@ -393,6 +464,13 @@ impl Sticky {
             }
         }
         ctx.request_repaint();
+    }
+    fn can_create(&mut self) -> bool {
+        if self.book.notes.len() >= MAX_NOTES {
+            self.say("Maximal 100.000 Notizen");
+            return false;
+        }
+        self.can_open()
     }
     fn can_open(&mut self) -> bool {
         if self.book.notes.iter().filter(|n| n.open).count() >= WINDOW_LIMIT {
@@ -467,7 +545,11 @@ impl Sticky {
         let (p, h) = if self.book.dock {
             (area.right_top() - vec2(WIDTH, 0.), area.height())
         } else {
-            let h = self.book.list_height.unwrap_or(area.height() * 0.60);
+            let h = self
+                .book
+                .list_height
+                .unwrap_or(area.height() * 0.60)
+                .clamp(MINH, area.height().max(MINH));
             (
                 self.book
                     .list_pos
@@ -482,10 +564,11 @@ impl Sticky {
         self.changed();
     }
     fn import(&mut self) -> Result<(), String> {
-        let Some(p) = rfd::FileDialog::new()
-            .add_filter("StickyCraft", &["json"])
-            .pick_file()
-        else {
+        let Some(p) = modal(|| {
+            rfd::FileDialog::new()
+                .add_filter("StickyCraft", &["json"])
+                .pick_file()
+        }) else {
             return Ok(());
         };
         let mut candidate = self.book.clone();
@@ -503,15 +586,21 @@ impl Sticky {
         Ok(())
     }
     fn export(&mut self) -> Result<(), String> {
-        if !ask("Notizen exportieren?","Der Export enthält deine Texte und Bilder unverschlüsselt. Wähle einen geschützten Speicherort. Fortfahren?"){return Ok(());}
-        let Some(p) = rfd::FileDialog::new()
-            .add_filter("StickyCraft", &["json"])
-            .set_file_name(format!(
-                "StickyCraft-{}.json",
-                chrono::Local::now().format("%Y-%m-%d-%H%M%S")
-            ))
-            .save_file()
-        else {
+        if !ask(
+            "Notizen exportieren?",
+            "Der Export enthält deine Texte und Bilder unverschlüsselt. Wähle einen geschützten Speicherort. Fortfahren?",
+        ) {
+            return Ok(());
+        }
+        let Some(p) = modal(|| {
+            rfd::FileDialog::new()
+                .add_filter("StickyCraft", &["json"])
+                .set_file_name(format!(
+                    "StickyCraft-{}.json",
+                    chrono::Local::now().format("%Y-%m-%d-%H%M%S")
+                ))
+                .save_file()
+        }) else {
             return Ok(());
         };
         let Some(s) = &self.store else { return Ok(()) };
@@ -520,7 +609,12 @@ impl Sticky {
         Ok(())
     }
     fn erase(&mut self, ctx: &Context) {
-        if !ask("Alle Notizen löschen?","Alle Zettel, Bilder und Einstellungen dieses Windows-Kontos werden aus StickyCraft entfernt. Eigene Exporte bleiben bestehen. Diese Aktion ist endgültig. Fortfahren?"){return;}
+        if !ask(
+            "Alle Notizen löschen?",
+            "Alle Zettel, Bilder und Einstellungen dieses Windows-Kontos werden aus StickyCraft entfernt. Eigene Exporte bleiben bestehen. Diese Aktion ist endgültig. Fortfahren?",
+        ) {
+            return;
+        }
         if let Err(e) = self.reset_profile(ctx) {
             err(&e);
         }
@@ -598,7 +692,11 @@ impl Sticky {
                 return;
             }
             self.snipping = None;
-            let result = snip::select();
+            if !self.can_create() {
+                focus(ctx, ViewportId::ROOT);
+                return;
+            }
+            let result = modal(snip::select);
             focus(ctx, ViewportId::ROOT);
             match result {
                 Ok(Some(img)) => {
@@ -623,49 +721,6 @@ impl Sticky {
             }
         }
     }
-}
-fn read_import(book: &mut Book, p: &Path) -> Result<usize, String> {
-    const LIMIT: u64 = 256 * 1024 * 1024;
-    let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
-    if f.metadata().map_err(|e| e.to_string())?.len() > LIMIT {
-        return Err("Die Datei ist größer als 256 MiB.".into());
-    }
-    let mut buf = Vec::new();
-    f.take(LIMIT + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
-    if buf.len() > LIMIT as usize {
-        return Err("Die Datei ist zu groß.".into());
-    }
-    let other: Book =
-        serde_json::from_slice(&buf).map_err(|_| "Ungültige StickyCraft-Sicherung.")?;
-    book.merge(other)
-}
-fn write_export(book: &Book, managed: &Path, p: &Path) -> Result<(), String> {
-    let dir = p
-        .parent()
-        .ok_or("Ungültiges Ziel.")?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    if dir.starts_with(managed.canonicalize().map_err(|e| e.to_string())?)
-        || p.extension()
-            .and_then(|s| s.to_str())
-            .is_none_or(|s| !s.eq_ignore_ascii_case("json"))
-    {
-        return Err("Bitte eine neue JSON-Datei außerhalb des App-Datenordners wählen.".into());
-    }
-    let data = serde_json::to_vec(book).map_err(|e| e.to_string())?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(p)
-        .map_err(|e| format!("Bitte einen neuen Dateinamen wählen. {e}"))?;
-    if let Err(e) = output.write_all(&data).and_then(|_| output.sync_all()) {
-        drop(output);
-        let _ = std::fs::remove_file(p);
-        return Err(e.to_string());
-    }
-    Ok(())
 }
 impl eframe::App for Sticky {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
@@ -701,7 +756,7 @@ impl eframe::App for Sticky {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level(self.book.top)));
         }
         self.windows(ctx, Theme::new(self.book.dark));
-        if info.close_requested() {
+        if self.exit_requested || info.close_requested() {
             self.close(ctx);
             if self.exiting {
                 return;

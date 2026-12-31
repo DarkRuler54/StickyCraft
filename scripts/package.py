@@ -13,7 +13,7 @@ SOURCE = OUT / f"{PREFIX}-Source.zip"
 FILES = [
     ".cargo/config.toml", ".gitignore", "Cargo.toml", "Cargo.lock", "build.rs",
     "windows.rc", "LICENSE", "THIRD_PARTY_NOTICES.txt", "README.md", "CREDITS.md",
-    "DATENSCHUTZ.md", "TESTBERICHT.md", "README.en.md", ".gitattributes",
+    "DATENSCHUTZ.md", "TESTBERICHT.md", "CHANGELOG.md", "README.en.md", ".gitattributes",
     "assets/stickycraft.ico", "assets/stickycraft.png", "docs/StickyCraft.png",
     "docs/StickyCraft-Notes.png",
     "installer/StickyCraft.iss", "installer/build.py", "installer/README.md",

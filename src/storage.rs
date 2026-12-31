@@ -32,8 +32,41 @@ pub struct Store {
     dir: PathBuf,
     // The operating system releases this exclusive handle even on a crash.
     _lock: File,
+    state: Mutex<Session>,
+}
+
+#[derive(Default)]
+struct Session {
     // A snapshot of the ciphertext lets us detect external changes before replacing it.
-    current: Mutex<Option<Vec<u8>>>,
+    current: Option<Vec<u8>>,
+    // Only retry removal while the leftover still matches the recorded metadata.
+    retry_cleanup: Option<TempStamp>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TempStamp {
+    created: u64,
+    modified: u64,
+    size: u64,
+}
+
+impl TempStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        Some(Self {
+            created: meta.creation_time(),
+            modified: meta.last_write_time(),
+            size: meta.len(),
+        })
+    }
+
+    fn cleanup(path: &Path) -> Option<Self> {
+        remove_if_present(path).err()?;
+        Self::read(path)
+    }
 }
 
 impl Store {
@@ -74,7 +107,7 @@ impl Store {
         Ok(Self {
             dir,
             _lock: lock,
-            current: Mutex::new(None),
+            state: Mutex::default(),
         })
     }
 
@@ -82,14 +115,14 @@ impl Store {
         &self.dir
     }
 
-    fn session(&self) -> Result<MutexGuard<'_, Option<Vec<u8>>>, String> {
-        self.current
+    fn session(&self) -> Result<MutexGuard<'_, Session>, String> {
+        self.state
             .lock()
             .map_err(|_| "Speichern unterbrochen. Bitte neu starten.".into())
     }
 
     pub fn load(&self) -> Result<Option<Book>, String> {
-        let mut current = self.session()?;
+        let mut session = self.session()?;
         let data = self.dir.join(DATA);
         let temp = self.dir.join(TEMP);
         let (mut bytes, recovery) = match read_file(&data)? {
@@ -97,7 +130,7 @@ impl Store {
             None => match read_file(&temp)? {
                 Some(bytes) => (bytes, true),
                 None => {
-                    *current = None;
+                    *session = Session::default();
                     return Ok(None);
                 }
             },
@@ -109,11 +142,17 @@ impl Store {
         // An interrupted very first save can leave the sole valid copy in TEMP.
         // If a committed copy exists it always wins over a partial write.
         if recovery {
-            commit(&temp, &data, false)?;
-        } else {
-            remove_if_present(&temp)?;
+            commit(&self.dir, false)?;
         }
-        *current = Some(bytes);
+        // A busy leftover must not prevent reading or exporting the valid book.
+        *session = Session {
+            current: Some(bytes),
+            retry_cleanup: if recovery {
+                None
+            } else {
+                TempStamp::cleanup(&temp)
+            },
+        };
         Ok(Some(book))
     }
 
@@ -125,10 +164,16 @@ impl Store {
     }
 
     pub fn save(&self, book: &Book) -> Result<(), String> {
-        let mut current = self.session()?;
-        book.validate()?;
-        let mut plain =
-            serde_json::to_vec(book).map_err(|_| "Notizen lassen sich nicht kodieren.")?;
+        let mut session = self.session()?;
+        let temp = self.dir.join(TEMP);
+        if let Some(previous) = session.retry_cleanup {
+            if TempStamp::read(&temp) == Some(previous) {
+                self.check_unchanged(&session.current)?;
+                remove_if_present(&temp)?;
+            }
+            session.retry_cleanup = None;
+        }
+        let mut plain = encode_book(book)?;
         let sealed = dpapi(&mut plain, true);
         wipe(&mut plain);
         drop(plain);
@@ -136,7 +181,6 @@ impl Store {
         if sealed.bytes().len() > MAX_BYTES {
             return Err(TOO_LARGE.into());
         }
-        let temp = self.dir.join(TEMP);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -147,22 +191,22 @@ impl Store {
         drop(file);
         let result = written
             .map_err(|e| format!("Speichern fehlgeschlagen. {e}"))
-            .and_then(|_| self.check_unchanged(&current))
-            .and_then(|_| commit(&temp, &self.dir.join(DATA), current.is_some()));
+            .and_then(|_| self.check_unchanged(&session.current))
+            .and_then(|_| commit(&self.dir, session.current.is_some()));
         if let Err(error) = result {
-            let _ = fs::remove_file(temp);
+            session.retry_cleanup = TempStamp::cleanup(&temp);
             return Err(error);
         }
-        *current = Some(sealed.bytes().to_vec());
+        session.current = Some(sealed.bytes().to_vec());
         Ok(())
     }
 
     pub fn erase(&self) -> Result<(), String> {
-        let mut current = self.session()?;
-        self.check_unchanged(&current)?;
+        let mut session = self.session()?;
+        self.check_unchanged(&session.current)?;
         remove_if_present(&self.dir.join(TEMP))?;
         remove_if_present(&self.dir.join(DATA))?;
-        *current = None;
+        *session = Session::default();
         Ok(())
     }
 }
@@ -221,10 +265,19 @@ fn remove_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
-fn commit(temp: &Path, data: &Path, replace: bool) -> Result<(), String> {
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let temp = wide(temp);
-    let data = wide(data);
+fn commit(dir: &Path, replace: bool) -> Result<(), String> {
+    // canonicalize supplies the extended Windows path prefix also used by
+    // std::fs for paths exceeding the legacy MAX_PATH limit.
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let wide = |name: &str| {
+        dir.join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let temp = wide(TEMP);
+    let data = wide(DATA);
     let flags = MOVEFILE_WRITE_THROUGH
         | if replace {
             MOVEFILE_REPLACE_EXISTING
@@ -324,6 +377,78 @@ fn dpapi(input: &mut [u8], protect: bool) -> Result<DpapiBuffer, String> {
     })
 }
 
+fn encode_book(book: &Book) -> Result<Vec<u8>, String> {
+    book.validate()?;
+    let mut data = serde_json::to_vec(book).map_err(|_| "Notizen lassen sich nicht kodieren.")?;
+    if data.len() > MAX_BYTES {
+        wipe(&mut data);
+        return Err(TOO_LARGE.into());
+    }
+    Ok(data)
+}
+
+pub(crate) fn read_import(book: &mut Book, p: &Path) -> Result<usize, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(p)
+        .map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Bitte eine reguläre Sicherungsdatei auswählen.".into());
+    }
+    if meta.len() > MAX_BYTES as u64 {
+        return Err("Die Datei ist größer als 256 MiB.".into());
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > MAX_BYTES {
+        return Err("Die Datei ist zu groß.".into());
+    }
+    // Windows editors may have added a UTF-8 byte order mark.
+    let json = buf.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf);
+    let other: Book =
+        serde_json::from_slice(json).map_err(|_| "Ungültige StickyCraft-Sicherung.")?;
+    book.merge(other)
+}
+
+pub(crate) fn write_export(book: &Book, managed: &Path, p: &Path) -> Result<(), String> {
+    let dir = p
+        .parent()
+        .ok_or("Ungültiges Ziel.")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let managed = managed.canonicalize().map_err(|e| e.to_string())?;
+    // Guard the entire managed tree, including case variants. A colon in
+    // the filename denotes an NTFS stream, not a standalone backup file.
+    if dir
+        .ancestors()
+        .any(|a| a.as_os_str().eq_ignore_ascii_case(managed.as_os_str()))
+        || p.file_name()
+            .is_none_or(|name| name.encode_wide().any(|c| c == b':' as u16))
+        || p.extension()
+            .and_then(|s| s.to_str())
+            .is_none_or(|s| !s.eq_ignore_ascii_case("json"))
+    {
+        return Err("Bitte eine neue JSON-Datei außerhalb des App-Datenordners wählen.".into());
+    }
+    let data = encode_book(book)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(p)
+        .map_err(|e| format!("Bitte einen neuen Dateinamen wählen. {e}"))?;
+    if let Err(e) = output.write_all(&data).and_then(|_| output.sync_all()) {
+        drop(output);
+        let _ = fs::remove_file(p);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +487,78 @@ mod tests {
                 let _ = fs::remove_dir(dir);
             }
         }
+    }
+
+    #[test]
+    fn utf8_bom_backup_roundtrips_with_settings_and_source_untouched() {
+        let scratch = Scratch::new();
+        let store = Store::open_profile(&scratch.0).unwrap();
+        let path = scratch.0.join("Sicherung 🎁.JSON");
+        let mut book = Book::default();
+        let id = book.create(3);
+        book.get_mut(id).unwrap().doc = crate::model::Rich::from("Büro\n☑ 東京");
+        write_export(&book, store.dir(), &path).unwrap();
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(fs::read(&path).unwrap());
+        fs::write(&path, &bytes).unwrap();
+        let mut target = Book {
+            dark: true,
+            ..Book::default()
+        };
+        target.create(6);
+        let result = read_import(&mut target, &path);
+        let after = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(target.notes[1].doc, book.notes[0].doc);
+        assert_eq!(target.notes[1].color, 3);
+        assert!(!target.notes[1].open);
+        assert_ne!(target.notes[1].id, id);
+        assert!(target.dark);
+        assert_eq!(after, bytes);
+    }
+
+    #[test]
+    fn export_must_be_a_new_json_file_outside_the_managed_tree() {
+        let scratch = Scratch::new();
+        let store = Store::open_profile(&scratch.0).unwrap();
+        let folder = store.dir().join("Unterordner");
+        fs::create_dir(&folder).unwrap();
+        let nested = scratch
+            .0
+            .join("sTiCKYcRaFT")
+            .join("uNTERORDNER")
+            .join("Kopie.JsOn");
+        let book = Book::default();
+        assert!(write_export(&book, store.dir(), &nested).is_err());
+        assert!(!folder.join("Kopie.JsOn").exists());
+        fs::remove_dir(folder).unwrap();
+        let filename = scratch.0.join("Ausgabe.txt");
+        fs::write(&filename, b"Behalten").unwrap();
+        let stream = scratch.0.join("Ausgabe.txt:Kopie.json");
+        let result = write_export(&book, store.dir(), &stream);
+        let stream_exists = stream.exists();
+        assert_eq!(fs::read(&filename).unwrap(), b"Behalten");
+        fs::remove_file(filename).unwrap();
+        assert!(result.is_err());
+        assert!(!stream_exists);
+    }
+
+    #[test]
+    fn invalid_book_cannot_produce_a_successful_but_unreadable_export() {
+        let scratch = Scratch::new();
+        let store = Store::open_profile(&scratch.0).unwrap();
+        let path = scratch.0.join("Sicherung.json");
+        let mut book = Book::default();
+        let id = book.create(3);
+        book.get_mut(id).unwrap().doc.text.push('a');
+        let result = write_export(&book, store.dir(), &path);
+        let exists = path.exists();
+        if exists {
+            fs::remove_file(path).unwrap();
+        }
+        assert!(result.is_err());
+        assert!(!exists);
     }
 
     #[test]
@@ -545,6 +742,79 @@ mod tests {
         fs::write(&temp, b"partial").unwrap();
         assert!(store.load().unwrap().is_some());
         assert!(!temp.exists());
+    }
+
+    #[test]
+    fn busy_stale_temp_allows_reading_and_retry_after_release() {
+        let scratch = Scratch::new();
+        let mut book = Book::default();
+        let id = book.create(1);
+        book.get_mut(id).unwrap().doc = crate::model::Rich::from("Vor dem Abbruch");
+        scratch.store().save(&book).unwrap();
+        let temp = scratch.0.join(TEMP);
+        fs::write(&temp, b"partial").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&temp)
+            .unwrap();
+        let store = scratch.store();
+        let mut recovered = store.load().unwrap().unwrap();
+        assert_eq!(recovered.get(id).unwrap().doc, book.get(id).unwrap().doc);
+        let original = fs::read(scratch.0.join(DATA)).unwrap();
+        recovered.get_mut(id).unwrap().doc = crate::model::Rich::from("Nach dem Abbruch");
+        assert!(store.save(&recovered).is_err());
+        assert_eq!(original, fs::read(scratch.0.join(DATA)).unwrap());
+        drop(reader);
+        store.save(&recovered).unwrap();
+        drop(store);
+        let saved = scratch.store().load().unwrap().unwrap();
+        assert_eq!(saved.get(id).unwrap().doc, recovered.get(id).unwrap().doc);
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn retry_does_not_remove_a_changed_temporary_file() {
+        let scratch = Scratch::new();
+        let book = Book::default();
+        scratch.store().save(&book).unwrap();
+        let temp = scratch.0.join(TEMP);
+        fs::write(&temp, b"partial").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&temp)
+            .unwrap();
+        let store = scratch.store();
+        store.load().unwrap().unwrap();
+        drop(reader);
+        fs::write(&temp, b"unexpected new file").unwrap();
+        assert!(store.save(&book).is_err());
+        assert_eq!(fs::read(&temp).unwrap(), b"unexpected new file");
+        fs::remove_file(temp).unwrap();
+        store.save(&book).unwrap();
+    }
+
+    #[test]
+    fn long_local_profile_can_commit_replace_and_recover() {
+        let scratch = Scratch::new();
+        let base = scratch.0.join("Ä".repeat(140)).join("Ü".repeat(140));
+        let store = Store::open_profile(&base).unwrap();
+        let mut book = Book::default();
+        store.save(&book).unwrap();
+        book.dark = true;
+        store.save(&book).unwrap();
+        let dir = store.dir().to_owned();
+        drop(store);
+        fs::rename(dir.join(DATA), dir.join(TEMP)).unwrap();
+        let reopened = Store::open_profile(&base).unwrap();
+        assert!(reopened.load().unwrap().unwrap().dark);
+        reopened.erase().unwrap();
+        drop(reopened);
+        fs::remove_file(dir.join(LOCK)).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(&base).unwrap();
+        fs::remove_dir(base.parent().unwrap()).unwrap();
     }
 
     #[test]

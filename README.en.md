@@ -8,7 +8,14 @@ The interface is in German. This guide uses the labels you will see on screen.
 
 ![StickyCraft showing four color-coded sample notes with a shopping list, a team meeting, a cycling route with a map, and a birthday checklist](docs/StickyCraft-Notes.png)
 
-## What's new in 1.0.1
+## What's new in 1.0.2
+
+- **Saving and closing.** StickyCraft finishes pending edits before closing a note. If saving fails, the note stays open. Once you have resolved the problem, press **Ctrl+S** in the note or the list to retry.
+- **Checklists and formatting.** Extending a checklist keeps completed items checked. The list preview handles Windows line breaks. Undo separates pasted text from what you typed just before it.
+- **Images and backups.** You can release Ctrl before V when pasting an image. Import accepts UTF-8 files with or without a byte order mark. See the [changelog](CHANGELOG.md) for details.
+- **Confirmations.** Warning dialogs default to Cancel. Press **Esc** to cancel or choose **OK** to proceed.
+
+## Getting started
 
 On first launch, the [note list is empty](docs/StickyCraft.png). Click **Neue Notiz** (New note), click the pencil icon, or press **Ctrl+N** to write your first note.
 
@@ -20,7 +27,9 @@ Each Windows account has its own data folder at `%LOCALAPPDATA%\StickyCraft`. Op
 
 ## Installation
 
-1. Download `StickyCraft-Setup-1.0.1-x64.exe`. The installer is unsigned. You can compare its SHA-256 checksum with the entry in `SHA256SUMS.txt` before running it.
+**Upgrading from 1.0.1.** Quit StickyCraft using **Meine Notizen → … → StickyCraft beenden**. Run the new installer over your existing installation. Your notes stay in the same profile. Importing them again would create duplicates.
+
+1. Download `StickyCraft-Setup-1.0.2-x64.exe`. The installer is unsigned. You can compare its SHA-256 checksum with the entry in `SHA256SUMS.txt` before running it.
 2. Run the installer and approve the Windows administrator prompt. Accept the suggested installation folder and choose whether to create a desktop shortcut.
 3. Open StickyCraft from the Start menu. The application runs with standard user privileges.
 
@@ -47,7 +56,8 @@ On a German keyboard, **Strg** means **Ctrl** and **Umschalt** means **Shift**.
 | **Ctrl+H** | Return to the list from a note |
 | **Ctrl+W** | Close the note window |
 | **Ctrl+D** | Delete a note |
-| **Ctrl+S** | Save immediately |
+| **Ctrl+S** | Save immediately or retry after a save error |
+| **Ctrl+V**, **Shift+Insert** | Paste text or an image from the clipboard |
 | **Ctrl+B**, **Ctrl+I**, **Ctrl+U**, **Ctrl+T** | Bold, italic, underline, or strikethrough |
 | **Ctrl+Shift+F**, **Ctrl+Shift+K**, **Ctrl+Shift+U** | Alternative shortcuts for bold, italic, or underline |
 | **Ctrl+Shift+L** | Toggle a bulleted list |
@@ -68,12 +78,13 @@ Uninstalling StickyCraft leaves your notes in place. If you also want to erase t
 
 | Item | Limit |
 | --- | --- |
+| Notes in a profile | 100,000 |
 | Note windows open at once | 32 |
 | Text per note | 160,000 characters |
 | Embedded PNG data across all notes | 60 MiB |
-| Imported PNG, JPEG, or WebP image | 20 MiB, 8,192 pixels per side, and 24 megapixels |
+| Imported PNG, JPEG, or WebP image | 20 MiB, 8,192 pixels per side, and 24 megapixels. Decoded image data is limited to 128 MiB per image. |
 | Stored image size | Larger images are scaled down to 2,048 pixels on the longest side |
-| Local data file | 256 MiB |
+| Local data file or JSON backup | 256 MiB per file |
 
 When docked, the note list uses the work area of the primary display.
 
